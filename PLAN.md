@@ -341,6 +341,45 @@ Fermion Collider (`collider_cli`) is a compact, well-engineered, zero-dependency
 
 ---
 
+### Phase 14 — Closed `/ask` Loop, Enhanced `@file` Mentions, `/gpu` Telemetry & Per-Profile Sampling
+
+**Goal:** Close the loop between second-opinion reviews and the primary model, surface live GPU/RAM telemetry for single-GPU multi-model workflows, and honor per-profile sampling settings.
+
+#### Deliverables
+1. **Closed `/ask` Loop (`/feed-ask [note]`, Live Progress & Clean `Ctrl-C`) (`agent.py`, `prompt.py`)**
+   - Cache the latest `/ask` second opinion and feed it directly into the primary model via `/feed-ask [instruction]`.
+   - Stream a live elapsed timer and estimated thinking token count during `/ask`, print `[in · TTFT · out @ tok/s]` stats afterward, and let `Ctrl-C` cancel only the review while still unloading the swapped GPU model.
+   - Expand `@file` / `@file:start-end` mentions inside `/ask` questions.
+2. **Upgraded `@file` / `@dir` Inline Mentions (`agent.py`, `prompt.py`)**
+   - Support GitHub-style `@file#L10-L20`, count ranges `@file:10+50`, reversed-range normalization, and `@dir/` directory listing attachments.
+3. **`/gpu` Command & Bottom-Bar VRAM Pill (`client.py`, `agent.py`, `prompt.py`)**
+   - Add `read_gpu_ram_snapshot()` (cached `nvidia-smi` + Linux `/proc/meminfo`) and `probe_local_profiles()` for `/gpu`, plus a compact `vram X.X/8G` (or `vram idle`) pill in the bottom status bar.
+4. **Per-Profile `top_p` / `/ask` `max_tokens` & 85% Context Heads-Up (`config.py`, `client.py`, `cli.py`, `agent.py`)**
+   - Support `top_p` in config/profiles and honor per-profile `temp`/`top_p`/`max_tokens` in both primary sessions and `/ask`.
+   - Warn when interactive context crosses 85% so users can run `/compact` before older reads are trimmed.
+
+#### Verification
+- Unit tests in `tests/test_phase14.py` covering `#L` / `+count` / `@dir/` mentions, `/ask` mention expansion + `top_p` + stats + `/feed-ask`, `Ctrl-C` GPU unload recovery, `/gpu` telemetry rendering, and config registration.
+
+---
+
+### Phase 15 — Multi-Profile `/bench` Shootout & Optional Auto-Compact *(Queued)*
+
+**Goal:** Turn ad-hoc local model comparisons into a built-in, reproducible single-GPU shootout command and add opt-in proactive compaction.
+
+#### Deliverables
+1. **Built-In Model Shootout (`/bench <p1> <p2> [...] [-- prompt]`) (`agent.py`, `prompt.py`)**
+   - Sequentially runs 2+ configured profiles against the same prompt (or the current `/ask` handoff packet / `@file` slice), hot-swapping single-GPU VRAM automatically between profiles (`fermion`, `strata`, `llama-server`, `ollama`).
+   - Captures per-profile `TTFT`, `decode tok/s`, total time, prompt/completion tokens, peak VRAM, and available RAM, printing a side-by-side comparison table and optionally saving raw responses to a Markdown/JSON report (`--out <path>`).
+   - Clean `Ctrl-C` stops the benchmark cleanly and unloads whichever model was active.
+2. **Opt-In Proactive Auto-Compact (`auto_compact_pct` config) (`config.py`, `agent.py`)**
+   - Optional threshold (e.g., `85%`) that runs `/compact` automatically between turns instead of only warning.
+
+#### Verification
+- Unit tests for `/bench` sequential hot-swap orchestration, table formatting, `--out` export, `Ctrl-C` cleanup, and opt-in `auto_compact_pct`.
+
+---
+
 ## 4. Progress Tracking
 
 - [x] **Phase 1:** Coding Tools, Diffs, Safety & Bug Fixes
@@ -356,3 +395,5 @@ Fermion Collider (`collider_cli`) is a compact, well-engineered, zero-dependency
 - [x] **Phase 11:** Lifecycle Hooks, Zero-Key `web_search` & `/stats` Telemetry
 - [x] **Phase 12:** Live-Tested Polish: Tool Steering, Scoped Approvals, Smart Trimming & `/retry`
 - [x] **Phase 13:** Project Test Loop, Cross-Profile Second Opinions & Session Search
+- [x] **Phase 14:** Closed `/ask` Loop, Enhanced `@file` Mentions, `/gpu` Telemetry & Per-Profile Sampling
+- [ ] **Phase 15:** Multi-Profile `/bench` Shootout & Optional Auto-Compact *(Queued)*
