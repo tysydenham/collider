@@ -1165,10 +1165,16 @@ def _format_stats_line(res: Dict[str, Any], color: bool) -> str:
     st = res.get("stats") or {}
     usage = res.get("usage") or {}
     in_tok = int(st.get("prompt_tokens") or usage.get("prompt_tokens") or 0)
-    cached = int(st.get("cached_tokens") or 0)
+    ptd = usage.get("prompt_tokens_details") if isinstance(usage, dict) else None
+    cached = int(st.get("cached_tokens") or (ptd.get("cached_tokens") if isinstance(ptd, dict) else 0) or 0)
     gen_tok = int(st.get("completion_tokens") or usage.get("completion_tokens") or 0)
     tps = float(st.get("decode_tok_s") or 0.0)
     ttft = float(res.get("ttft_s") or st.get("prefill_s") or 0.0)
+    if tps <= 0.0 and gen_tok >= 2:
+        total_s = float(res.get("total_s") or 0.0)
+        decode_s = max(0.0, total_s - ttft) if total_s > ttft else total_s
+        if decode_s >= 0.05:
+            tps = gen_tok / decode_s
     cache_pct = int(round(100.0 * cached / in_tok)) if in_tok > 0 else 0
     cache_note = f"{cache_pct}% cached" if cached > 0 else "cold"
     tau = st.get("spec_tau")
@@ -1243,6 +1249,7 @@ class AgentSession:
         self._total_cached_tokens = 0
         self._total_completion_tokens = 0
         self._tps_samples: List[float] = []
+        self._last_decode_tps: float = 0.0
         self._tool_counts: Dict[str, int] = {}
         self._undo_stack: List[List[Dict[str, Any]]] = []
         self._turn_history: List[Dict[str, Any]] = []
@@ -1912,6 +1919,7 @@ class AgentSession:
         self._total_cached_tokens = 0
         self._total_completion_tokens = 0
         self._tps_samples.clear()
+        self._last_decode_tps = 0.0
         self._tool_counts.clear()
         self.session_id = None
         self.session_name = None
@@ -2358,13 +2366,21 @@ class AgentSession:
                 usage_info = res.get("usage") or {}
                 pt = int(st_info.get("prompt_tokens") or usage_info.get("prompt_tokens") or 0)
                 ct_tok = int(st_info.get("completion_tokens") or usage_info.get("completion_tokens") or 0)
-                cached_tok = int(st_info.get("cached_tokens") or 0)
+                ptd_info = usage_info.get("prompt_tokens_details") if isinstance(usage_info, dict) else None
+                cached_tok = int(st_info.get("cached_tokens") or (ptd_info.get("cached_tokens") if isinstance(ptd_info, dict) else 0) or 0)
                 tps_val = float(st_info.get("decode_tok_s") or 0.0)
+                if tps_val <= 0.0 and ct_tok >= 2:
+                    tot_s = float(res.get("total_s") or 0.0)
+                    ttft_v = float(res.get("ttft_s") or 0.0)
+                    dec_s = max(0.0, tot_s - ttft_v) if tot_s > ttft_v else tot_s
+                    if dec_s >= 0.05:
+                        tps_val = ct_tok / dec_s
                 self._model_calls += 1
                 self._total_prompt_tokens += pt
                 self._total_cached_tokens += cached_tok
                 self._total_completion_tokens += ct_tok
                 if tps_val > 0:
+                    self._last_decode_tps = round(tps_val, 1)
                     self._tps_samples.append(tps_val)
                 if pt > 0:
                     self._last_prompt_tokens = pt
@@ -3202,9 +3218,10 @@ def run_agent_session(
     def _status_footer() -> Tuple[str, str]:
         st = session.context_stats()
         ctx_part = f"ctx {int(round(st['percent_used']))}%" if st.get("percent_used") is not None else f"~{st['estimated_tokens']} tok"
+        tps_part = f" · {session._last_decode_tps:.1f} tok/s" if session._last_decode_tps > 0 else ""
         plan_part = "[PLAN] · " if session.plan_mode else ""
         prof_part = f"{cur_profile} · " if cur_profile else ""
-        right = f"{plan_part}{ctx_part} · {prof_part}{session.client.model} · {session.effort} · {session.approval}"
+        right = f"{plan_part}{ctx_part}{tps_part} · {prof_part}{session.client.model} · {session.effort} · {session.approval}"
         return "/ commands · @ file · Ctrl-R history", right
 
     def _kill_provider(prefix: str) -> List[Tuple[str, str]]:

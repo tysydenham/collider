@@ -381,6 +381,7 @@ class ColliderClient:
         finish_reason = "stop"
         got_finish = False
         stats: Dict[str, Any] = {}
+        timings: Dict[str, Any] = {}
         usage: Dict[str, Any] = {}
         stuck: Any = None
 
@@ -395,12 +396,20 @@ class ColliderClient:
                 on_thinking(rc)
             if ct and on_content:
                 on_content(ct)
+            j_stats = dict(obj.get("fermion_stats") or {})
+            j_timings = obj.get("timings") if isinstance(obj.get("timings"), dict) else {}
+            if j_timings:
+                if not j_stats.get("decode_tok_s") and j_timings.get("predicted_per_second"):
+                    j_stats["decode_tok_s"] = float(j_timings["predicted_per_second"])
+                if not j_stats.get("cached_tokens") and j_timings.get("cache_n"):
+                    j_stats["cached_tokens"] = int(j_timings["cache_n"])
             return {
                 "thinking": rc,
                 "content": ct,
                 "tool_calls": msg.get("tool_calls") or [],
                 "finish_reason": choice.get("finish_reason") or "stop",
-                "stats": obj.get("fermion_stats") or {},
+                "stats": j_stats,
+                "timings": j_timings,
                 "usage": obj.get("usage") or {},
                 "stuck": obj.get("fermion_stuck"),
                 "ttft_s": round(time.perf_counter() - t_req, 3),
@@ -435,7 +444,9 @@ class ColliderClient:
             if obj.get("error"):
                 raise RuntimeError(f"Server error: {_error_message(obj)}")
             if obj.get("fermion_stats"):
-                stats = obj["fermion_stats"]
+                stats = dict(obj["fermion_stats"])
+            if isinstance(obj.get("timings"), dict):
+                timings = obj["timings"]
             if obj.get("fermion_stuck"):
                 stuck = obj["fermion_stuck"]
             if obj.get("usage"):
@@ -491,6 +502,31 @@ class ColliderClient:
                         entry["function"]["arguments"] += a if isinstance(a, str) else json.dumps(a, ensure_ascii=False)
 
         t_end = time.perf_counter()
+        ttft_s = round((first_tok_t - t_req), 3) if first_tok_t is not None else round(t_end - t_req, 3)
+        total_s = round(t_end - t_req, 3)
+        if timings:
+            if not stats.get("decode_tok_s") and timings.get("predicted_per_second"):
+                try:
+                    stats["decode_tok_s"] = float(timings["predicted_per_second"])
+                except (TypeError, ValueError):
+                    pass
+            if not stats.get("cached_tokens") and timings.get("cache_n"):
+                try:
+                    stats["cached_tokens"] = int(timings["cache_n"])
+                except (TypeError, ValueError):
+                    pass
+        if not stats.get("cached_tokens") and isinstance(usage, dict):
+            ptd = usage.get("prompt_tokens_details")
+            if isinstance(ptd, dict) and ptd.get("cached_tokens"):
+                try:
+                    stats["cached_tokens"] = int(ptd["cached_tokens"])
+                except (TypeError, ValueError):
+                    pass
+        if not stats.get("decode_tok_s"):
+            gen_tok = int(stats.get("completion_tokens") or (usage.get("completion_tokens") if isinstance(usage, dict) else 0) or 0)
+            decode_s = (t_end - first_tok_t) if first_tok_t is not None else (t_end - t_req)
+            if gen_tok >= 2 and decode_s >= 0.05:
+                stats["decode_tok_s"] = round(gen_tok / decode_s, 2)
         ordered_tcs = [tool_calls_by_idx[i] for i in sorted(tool_calls_by_idx.keys())]
         return {
             "thinking": "".join(thinking_parts),
@@ -498,10 +534,11 @@ class ColliderClient:
             "tool_calls": ordered_tcs,
             "finish_reason": finish_reason,
             "stats": stats,
+            "timings": timings,
             "usage": usage,
             "stuck": stuck,
-            "ttft_s": round((first_tok_t - t_req), 3) if first_tok_t is not None else round(t_end - t_req, 3),
-            "total_s": round(t_end - t_req, 3),
+            "ttft_s": ttft_s,
+            "total_s": total_s,
         }
 
 

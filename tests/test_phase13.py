@@ -272,6 +272,53 @@ class TestPhase13AskUndoListAndSessionSearch(unittest.TestCase):
             self.assertIn("hit max_tokens while thinking", txt)
             self.assertIn("found one edge case in parser", txt)
 
+    def test_tok_s_from_timings_or_wall_clock_and_cached_tokens_details(self):
+        from collider_cli.agent import _format_stats_line
+
+        # 1. Strata / llama.cpp style timings + prompt_tokens_details.cached_tokens
+        res_strata = {
+            "stats": {"decode_tok_s": 48.9},
+            "usage": {
+                "prompt_tokens": 1000,
+                "completion_tokens": 200,
+                "prompt_tokens_details": {"cached_tokens": 800},
+            },
+            "ttft_s": 1.2,
+            "total_s": 5.3,
+        }
+        line1 = _format_stats_line(res_strata, color=False)
+        self.assertIn("80% cached", line1)
+        self.assertIn("@ 48.9 tok/s", line1)
+
+        # 2. Generic OpenAI server without fermion_stats or timings falls back to wall-clock decode tok/s
+        res_generic = {
+            "stats": {},
+            "usage": {"prompt_tokens": 500, "completion_tokens": 100},
+            "ttft_s": 1.0,
+            "total_s": 3.0,
+        }
+        line2 = _format_stats_line(res_generic, color=False)
+        self.assertIn("@ 50.0 tok/s", line2)
+
+        # 3. AgentSession records _last_decode_tps for the bottom status bar
+        client = ColliderClient(base_url="http://127.0.0.1:9/v1", model="qwen4-35b-a3b-compact")
+        session = AgentSession(client, registry=None)
+        fake_res = {
+            "thinking": "",
+            "content": "hello",
+            "tool_calls": [],
+            "finish_reason": "stop",
+            "stats": {},
+            "usage": {"prompt_tokens": 400, "completion_tokens": 120, "prompt_tokens_details": {"cached_tokens": 200}},
+            "stuck": None,
+            "ttft_s": 0.5,
+            "total_s": 3.5,
+        }
+        with mock.patch.object(client, "stream_chat_completion", return_value=fake_res):
+            session.run_turn("hi", out_stream=io.StringIO(), err_stream=io.StringIO())
+        self.assertEqual(session._last_decode_tps, 40.0)
+        self.assertEqual(session._last_cached_tokens, 200)
+
     def test_undo_list_previews_checkpoints_without_reverting(self):
         with tempfile.TemporaryDirectory() as td:
             reg = ToolRegistry()
