@@ -3825,6 +3825,12 @@ def run_agent_session(
                                     sys.stdout.flush()
                             alt_md.feed(chunk)
 
+                        alt_temp = 0.3
+                        if pcfg.get("temp") is not None:
+                            try:
+                                alt_temp = float(pcfg["temp"])
+                            except (TypeError, ValueError):
+                                alt_temp = 0.3
                         alt_res = alt_client.stream_chat_completion(
                             messages=[
                                 {
@@ -3838,7 +3844,7 @@ def run_agent_session(
                             ],
                             tools=None,
                             effort=alt_effort,
-                            temperature=0.3,
+                            temperature=alt_temp,
                             max_tokens=6144,
                             on_thinking=_on_alt_thinking,
                             on_content=_on_alt_content,

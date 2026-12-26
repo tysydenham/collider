@@ -397,6 +397,36 @@ class TestPhase13AskUndoListAndSessionSearch(unittest.TestCase):
                     finally:
                         os.chdir(old_cwd)
 
+    def test_ask_honors_profile_temp_and_defaults_to_0_3(self):
+        captured = []
+
+        def fake_stream(self_client, messages, **kwargs):
+            captured.append(kwargs.get("temperature"))
+            on_content = kwargs.get("on_content")
+            if on_content:
+                on_content("Looks good.")
+            return {"content": "Looks good.", "thinking": "", "finish_reason": "stop"}
+
+        with ScriptedServer([]) as srv:
+            client = ColliderClient(base_url=srv.base_url, model="primary-model")
+            profiles = {
+                "cascade3": {"base_url": srv.base_url, "model": "nemotron-cascade-3", "temp": 0.6, "no_autostart": True},
+                "default_t": {"base_url": srv.base_url, "model": "other-model", "no_autostart": True},
+            }
+            inputs = iter(["/ask cascade3 check this", "/ask default_t check this", "/exit"])
+            out = io.StringIO()
+            with mock.patch.object(ColliderClient, "stream_chat_completion", fake_stream):
+                with redirect_stdout(out):
+                    rc = run_agent_session(
+                        client,
+                        None,
+                        profiles=profiles,
+                        interactive=True,
+                        input_fn=lambda _p="": next(inputs),
+                    )
+            self.assertEqual(rc, 0)
+            self.assertEqual(captured, [0.6, 0.3])
+
 
 if __name__ == "__main__":
     unittest.main()
