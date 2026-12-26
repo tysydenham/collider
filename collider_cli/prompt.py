@@ -48,6 +48,7 @@ SLASH_COMMANDS: Tuple[SlashCommandSpec, ...] = (
     SlashCommandSpec("/test", "[cmd]", "Run project tests and optionally send failures to the model to fix", takes_arg=False),
     SlashCommandSpec("/ask", "<profile> [q]", "Get a second opinion from another profile without switching", takes_arg=True),
     SlashCommandSpec("/feed-ask", "[note]", "Send the last /ask second opinion to the primary model to act on", takes_arg=False),
+    SlashCommandSpec("/bench", "<p1> <p2> [-- q]", "Benchmark 2+ profiles side-by-side on the same prompt", takes_arg=True),
     SlashCommandSpec("/review", "[--staged|ref]", "Review current git diff, --staged diff, or diff against <ref>", takes_arg=False),
     SlashCommandSpec("/commit", "", "Draft a commit message from git diff and commit after approval", takes_arg=False),
     SlashCommandSpec("/ps", "", "List managed background processes", takes_arg=False),
@@ -218,19 +219,46 @@ def get_completions(
                 if ch.startswith(arg_prefix.lower())
             ]
             return ("arg", items) if items else ("", [])
-        if arg_providers and cmd in arg_providers and " " not in arg_prefix:
+        if arg_providers and cmd in arg_providers and (" " not in arg_prefix or (cmd == "/bench" and " -- " not in f" {arg_prefix} ")):
+            if cmd == "/bench" and " " in arg_prefix:
+                last_sp = arg_prefix.rfind(" ")
+                cur_tok = arg_prefix[last_sp + 1 :]
+                tok_start_b = arg_start + last_sp + 1
+                used_toks = set(arg_prefix[:last_sp].split())
+                if cur_tok.startswith("-"):
+                    return "", []
+                try:
+                    provided = [
+                        (val, desc)
+                        for val, desc in arg_providers[cmd](cur_tok)
+                        if val not in used_toks
+                    ]
+                except Exception:
+                    provided = []
+                items = [
+                    CompletionItem(
+                        insert=val + " ",
+                        label=f"/bench ... {val}",
+                        description=desc,
+                        replace_start=tok_start_b,
+                        replace_end=cursor,
+                        submit_on_enter=False,
+                    )
+                    for val, desc in provided
+                ]
+                return ("arg", items) if items else ("", [])
             try:
                 provided = arg_providers[cmd](arg_prefix)
             except Exception:
                 provided = []
             items = [
                 CompletionItem(
-                    insert=val,
+                    insert=val + (" " if cmd == "/bench" else ""),
                     label=f"{cmd} {val}",
                     description=desc,
                     replace_start=arg_start,
                     replace_end=cursor,
-                    submit_on_enter=True,
+                    submit_on_enter=(cmd != "/bench"),
                 )
                 for val, desc in provided
             ]

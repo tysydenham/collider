@@ -363,7 +363,7 @@ Fermion Collider (`collider_cli`) is a compact, well-engineered, zero-dependency
 
 ---
 
-### Phase 15 — Multi-Profile `/bench` Shootout & Optional Auto-Compact *(Queued)*
+### Phase 15 — Multi-Profile `/bench` Shootout & Optional Auto-Compact
 
 **Goal:** Turn ad-hoc local model comparisons into a built-in, reproducible single-GPU shootout command and add opt-in proactive compaction.
 
@@ -396,4 +396,4 @@ Fermion Collider (`collider_cli`) is a compact, well-engineered, zero-dependency
 - [x] **Phase 12:** Live-Tested Polish: Tool Steering, Scoped Approvals, Smart Trimming & `/retry`
 - [x] **Phase 13:** Project Test Loop, Cross-Profile Second Opinions & Session Search
 - [x] **Phase 14:** Closed `/ask` Loop, Enhanced `@file` Mentions, `/gpu` Telemetry & Per-Profile Sampling
-- [ ] **Phase 15:** Multi-Profile `/bench` Shootout & Optional Auto-Compact *(Queued)*
+- [x] **Phase 15:** Multi-Profile `/bench` Shootout & Optional Auto-Compact

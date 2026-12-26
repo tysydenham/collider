@@ -537,6 +537,9 @@ def _apply_config(
         args.test_cmd = cfg["test_cmd"].strip()
     if "bell_after_s" in cfg and isinstance(cfg["bell_after_s"], (int, float)) and cfg["bell_after_s"] >= 0 and can_set("bell_after_s"):
         args.bell_after_s = float(cfg["bell_after_s"])
+    if "auto_compact_pct" in cfg and isinstance(cfg["auto_compact_pct"], (int, float)):
+        v_acp = float(cfg["auto_compact_pct"])
+        args.auto_compact_pct = v_acp if 50.0 <= v_acp <= 98.0 else None
     if "all_tools" in cfg and isinstance(cfg["all_tools"], bool) and can_set("all_tools"):
         args.all_tools = cfg["all_tools"]
     if "approval" in cfg and cfg["approval"] in APPROVAL_CHOICES and can_set("approval"):
@@ -698,6 +701,7 @@ def _cmd_run(args) -> int:
             low_vram=bool(getattr(args, "low_vram", False)),
             test_cmd=getattr(args, "test_cmd", None),
             bell_after_s=float(getattr(args, "bell_after_s", 15.0)),
+            auto_compact_pct=getattr(args, "auto_compact_pct", None),
             max_steps=max(1, int(getattr(args, "max_steps", 50) or 50)),
         )
     except RuntimeError as exc:

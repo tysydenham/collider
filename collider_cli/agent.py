@@ -18,7 +18,7 @@ import time
 import uuid
 from collections import deque
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .client import (
     ColliderClient,
@@ -1301,7 +1301,9 @@ class AgentSession:
         self._tps_samples: List[float] = []
         self._last_decode_tps: float = 0.0
         self._last_ask: Optional[Dict[str, Any]] = None
+        self._last_bench: Optional[List[Dict[str, Any]]] = None
         self.top_p: Optional[float] = None
+        self.auto_compact_pct: Optional[float] = None
         self._tool_counts: Dict[str, int] = {}
         self._undo_stack: List[List[Dict[str, Any]]] = []
         self._turn_history: List[Dict[str, Any]] = []
@@ -2016,6 +2018,9 @@ class AgentSession:
             self.top_p = float(profile["top_p"])
         else:
             self.top_p = None
+        if "auto_compact_pct" in profile and isinstance(profile["auto_compact_pct"], (int, float)):
+            v_acp = float(profile["auto_compact_pct"])
+            self.auto_compact_pct = v_acp if 50.0 <= v_acp <= 98.0 else None
         if "max_tokens" in profile and isinstance(profile["max_tokens"], int) and profile["max_tokens"] > 0:
             self.max_tokens = int(profile["max_tokens"])
         if "max_steps" in profile and isinstance(profile["max_steps"], int) and profile["max_steps"] > 0:
@@ -2524,6 +2529,35 @@ class AgentSession:
         err_stream=None,
         extra_images: Optional[List[Tuple[Dict[str, Any], str]]] = None,
     ) -> Dict[str, Any]:
+        if (
+            self.auto_compact_pct is not None
+            and 50.0 <= self.auto_compact_pct <= 98.0
+            and self.context_window
+            and len(self.messages) > 3
+        ):
+            pct_pre = self.context_stats().get("percent_used")
+            if pct_pre is not None and pct_pre >= self.auto_compact_pct:
+                o_ac = out_stream or sys.stdout
+                e_ac = err_stream or sys.stderr
+                if interactive:
+                    o_ac.write(
+                        _c(
+                            DIM,
+                            f"  [auto-compact: context at {int(round(pct_pre))}% (>= {int(round(self.auto_compact_pct))}%) — compacting…]\n",
+                            _use_color(o_ac),
+                        )
+                    )
+                    o_ac.flush()
+                res_ac = self.compact_with_model(err_stream=e_ac)
+                if interactive and res_ac.get("compacted"):
+                    o_ac.write(
+                        _c(
+                            GREEN,
+                            f"  ✓ Auto-compacted ({res_ac['mode']}): ~{res_ac['before_tokens']:,} -> ~{res_ac['after_tokens']:,} tokens.\n",
+                            _use_color(o_ac),
+                        )
+                    )
+                    o_ac.flush()
         expanded_text, attached, img_blocks = expand_mentions(user_text, self.cwd)
         queued = list(self._pending_images)
         self._pending_images.clear()
@@ -3059,6 +3093,135 @@ class AgentSession:
         return {"ok": True, "content": last_res.get("content", ""), "tools": used_tools, "steps": self.max_steps, "response": last_res}
 
 
+def parse_bench_args(
+    raw: str,
+    available_profiles: Sequence[str],
+) -> Tuple[List[str], Optional[str], str, Optional[str]]:
+    """Parse `/bench <p1> <p2> [...] [--out <path>] [-- <prompt>]` arguments.
+
+    Returns `(targets, out_path, prompt_text, error_msg)`.
+    """
+    avail_set = set(available_profiles or [])
+    s = (raw or "").strip()
+    if not s:
+        return [], None, "", "empty"
+    tokens = s.split()
+    targets: List[str] = []
+    out_path: Optional[str] = None
+    prompt_start_idx: Optional[int] = None
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "--":
+            prompt_start_idx = i + 1
+            break
+        if tok in ("--out", "-o"):
+            if i + 1 >= len(tokens):
+                return [], None, "", "Missing path after --out"
+            out_path = tokens[i + 1]
+            i += 2
+            continue
+        if tok.startswith("--out="):
+            out_path = tok.split("=", 1)[1].strip() or None
+            if not out_path:
+                return [], None, "", "Missing path after --out="
+            i += 1
+            continue
+        if tok in avail_set:
+            if tok not in targets:
+                targets.append(tok)
+            i += 1
+            continue
+        if not targets:
+            return [], None, "", f"Unknown profile {tok!r}"
+        prompt_start_idx = i
+        break
+    prompt_text = " ".join(tokens[prompt_start_idx:]).strip() if prompt_start_idx is not None else ""
+    if not targets:
+        return [], out_path, prompt_text, "Specify at least one configured profile"
+    return targets, out_path, prompt_text, None
+
+
+def format_bench_table(rows: Sequence[Dict[str, Any]]) -> str:
+    """Format a compact aligned side-by-side comparison table for `/bench` results."""
+    headers = ("Profile", "Model", "Status", "TTFT", "Speed", "Total", "In/Out", "VRAM", "RAM Free")
+    table_rows: List[Tuple[str, ...]] = []
+    for r in rows:
+        ttft_s = f"{r['ttft_s']:.1f}s" if r.get("ttft_s") is not None else "-"
+        tps_s = f"{r['decode_tok_s']:.1f} tok/s" if (r.get("decode_tok_s") or 0) > 0 else "-"
+        tot_s = f"{r['total_s']:.1f}s" if r.get("total_s") is not None else "-"
+        pt = r.get("prompt_tokens")
+        ct = r.get("completion_tokens")
+        tok_s = f"{pt or 0}/{ct or 0}" if (pt is not None or ct is not None) else "-"
+        vram_m = r.get("vram_mib")
+        vram_s = f"{vram_m / 1024.0:.2f} GiB" if vram_m is not None else "-"
+        ram_f = r.get("ram_avail_gib")
+        ram_s = f"{ram_f:.2f} GiB" if ram_f is not None else "-"
+        table_rows.append(
+            (
+                str(r.get("profile") or ""),
+                str(r.get("model") or "")[:24],
+                str(r.get("status") or "ok"),
+                ttft_s,
+                tps_s,
+                tot_s,
+                tok_s,
+                vram_s,
+                ram_s,
+            )
+        )
+    widths = [max(len(headers[c]), *(len(tr[c]) for tr in table_rows)) for c in range(len(headers))] if table_rows else [len(h) for h in headers]
+
+    def _fmt_row(cols: Tuple[str, ...]) -> str:
+        return "  ".join(cols[c].ljust(widths[c]) if c < 3 else cols[c].rjust(widths[c]) for c in range(len(cols)))
+
+    sep = "  ".join("-" * w for w in widths)
+    lines = [_fmt_row(headers), sep]
+    for tr in table_rows:
+        lines.append(_fmt_row(tr))
+    return "\n".join(lines)
+
+
+def format_bench_report(
+    rows: Sequence[Dict[str, Any]],
+    prompt_text: str,
+    *,
+    as_json: bool = False,
+) -> str:
+    """Render full `/bench` results as JSON or Markdown (summary table + per-model responses)."""
+    if as_json:
+        return json.dumps({"prompt": prompt_text, "results": list(rows)}, indent=2, ensure_ascii=False) + "\n"
+    md_lines = [
+        "# Collider Model Benchmark",
+        "",
+        "## Summary",
+        "",
+        "| Profile | Model | Status | TTFT | Speed | Total | In/Out | VRAM | RAM Free |",
+        "|---|---|---|---:|---:|---:|---:|---:|---:|",
+    ]
+    for r in rows:
+        ttft_s = f"{r['ttft_s']:.1f}s" if r.get("ttft_s") is not None else "-"
+        tps_s = f"{r['decode_tok_s']:.1f} tok/s" if (r.get("decode_tok_s") or 0) > 0 else "-"
+        tot_s = f"{r['total_s']:.1f}s" if r.get("total_s") is not None else "-"
+        tok_s = f"{r.get('prompt_tokens') or 0}/{r.get('completion_tokens') or 0}"
+        vram_s = f"{r['vram_mib'] / 1024.0:.2f} GiB" if r.get("vram_mib") is not None else "-"
+        ram_s = f"{r['ram_avail_gib']:.2f} GiB" if r.get("ram_avail_gib") is not None else "-"
+        md_lines.append(
+            f"| `{r.get('profile', '')}` | `{r.get('model', '')}` | {r.get('status', 'ok')} | "
+            f"{ttft_s} | {tps_s} | {tot_s} | {tok_s} | {vram_s} | {ram_s} |"
+        )
+    md_lines.extend(["", "## Prompt", "", "```text", prompt_text, "```", ""])
+    for r in rows:
+        md_lines.append(f"## {r.get('profile', '')} ({r.get('model', '')})")
+        md_lines.append("")
+        if r.get("error"):
+            md_lines.append(f"> Error: {r['error']}")
+        else:
+            md_lines.append(str(r.get("content") or "(empty response)"))
+        md_lines.append("")
+    return "\n".join(md_lines)
+
+
 HELP_TEXT = (
     "  /clear              Reset conversation history\n"
     "  /tools              List registered built-in, custom, and MCP tools\n"
@@ -3079,6 +3242,7 @@ HELP_TEXT = (
     "  /test [cmd]         Run project tests (auto-detected or test_cmd) with optional auto-fix\n"
     "  /ask <prof> [q]     Get a second opinion from another profile without switching\n"
     "  /feed-ask [note]    Send the last /ask second opinion to the primary model to act on\n"
+    "  /bench <p1> <p2>    Benchmark 2+ profiles side-by-side on the same prompt (--out file)\n"
     "  /review [--staged|r] Review git diff (working tree, --staged, or against <ref>)\n"
     "  /commit             Draft a commit message from git diff and commit after confirmation\n"
     "  /ps                 List managed background processes\n"
@@ -3157,6 +3321,7 @@ def run_agent_session(
     low_vram: bool = False,
     test_cmd: Optional[str] = None,
     bell_after_s: float = 15.0,
+    auto_compact_pct: Optional[float] = None,
     max_steps: int = 50,
 ) -> int:
     """Run one-shot or interactive REPL session."""
@@ -3185,6 +3350,8 @@ def run_agent_session(
     )
     if top_p is not None:
         session.top_p = float(top_p)
+    if auto_compact_pct is not None and 50.0 <= float(auto_compact_pct) <= 98.0:
+        session.auto_compact_pct = float(auto_compact_pct)
     color = _use_color(sys.stdout)
     if interactive is None:
         interactive = one_shot_prompt is None and sys.stdin.isatty()
@@ -3322,6 +3489,7 @@ def run_agent_session(
         "/resume": _resume_provider,
         "/profile": _profile_provider,
         "/ask": _profile_provider,
+        "/bench": _profile_provider,
         "/model": _model_provider,
         "/theme": _theme_provider,
         "/kill": _kill_provider,
@@ -3642,6 +3810,20 @@ def run_agent_session(
                                 bell_after_s = parsed_val
                             except ValueError:
                                 valid = False
+                        elif ckey == "auto_compact_pct":
+                            if raw_val.lower() in ("off", "none", "0", "false"):
+                                parsed_val = 0
+                                session.auto_compact_pct = None
+                            else:
+                                try:
+                                    v_ac = float(raw_val)
+                                    if 50.0 <= v_ac <= 98.0:
+                                        parsed_val = int(round(v_ac)) if v_ac.is_integer() else v_ac
+                                        session.auto_compact_pct = v_ac
+                                    else:
+                                        valid = False
+                                except ValueError:
+                                    valid = False
                         elif ckey == "default_profile":
                             parsed_val = raw_val
                         else:
@@ -3657,8 +3839,18 @@ def run_agent_session(
                         continue
                     print(f"Config file: {user_config_path()}")
                     print(f"  theme={session.theme.name} · effort={session.effort} · approval={session.approval}")
-                    print(f"  show_diff={session.show_diff} · show_thinking={session.show_thinking} · raw_output={session.raw_output} · bell_after_s={bell_after_s:g}")
-                    print(_c(DIM, "  Usage: /config set <theme|approval|effort|show_diff|show_thinking|raw_output|all_tools|bell_after_s|default_profile> <value>", color))
+                    print(
+                        f"  show_diff={session.show_diff} · show_thinking={session.show_thinking} "
+                        f"· raw_output={session.raw_output} · bell_after_s={bell_after_s:g} "
+                        f"· auto_compact_pct={session.auto_compact_pct or 'off'}"
+                    )
+                    print(
+                        _c(
+                            DIM,
+                            "  Usage: /config set <theme|approval|effort|show_diff|show_thinking|raw_output|all_tools|bell_after_s|auto_compact_pct|default_profile> <value>",
+                            color,
+                        )
+                    )
                     continue
                 if cmd == "/ps":
                     procs = get_background_manager().list()
@@ -4035,6 +4227,247 @@ def run_agent_session(
                                     flush=True,
                                 )
                         alt_client.close()
+                    continue
+                if cmd == "/bench":
+                    rest_b = text[len("/bench"):].strip()
+                    b_targets, b_out_path, b_prompt_raw, b_err = parse_bench_args(rest_b, sorted(profs))
+                    if b_err:
+                        avail = ", ".join(sorted(profs)) or "none"
+                        if b_err == "empty":
+                            print(
+                                f"Usage: /bench <profile1> <profile2> [...] [--out report.md] [-- prompt]\n"
+                                f"  Available profiles: {avail}"
+                            )
+                        else:
+                            print(_c(RED, f"✗ /bench: {b_err}. Available profiles: {avail}", color))
+                        continue
+                    b_prompt_expanded = b_prompt_raw
+                    if b_prompt_raw:
+                        b_prompt_expanded, b_attached, _b_imgs = expand_mentions(b_prompt_raw, session.cwd)
+                        if b_attached and interactive:
+                            print(_c(DIM, f"  📎 attached {', '.join(b_attached)}", color))
+                        bench_user_msg = b_prompt_expanded
+                        bench_sys_msg = (
+                            "You are a concise, precise software engineer answering a benchmark prompt. "
+                            "Be concrete, accurate, and direct."
+                        )
+                    else:
+                        handoff_b = session.build_ask_handoff(None)
+                        if handoff_b is None:
+                            print(
+                                _c(
+                                    YELLOW,
+                                    "No conversation reply or staged diff yet — pass a prompt: /bench <p1> <p2> -- <prompt>",
+                                    color,
+                                )
+                            )
+                            continue
+                        bench_user_msg = handoff_b
+                        bench_sys_msg = (
+                            "You are a concise, critical technical reviewer providing a grounded second opinion. "
+                            "Base your findings on the tool execution trace, git status, and git diff provided."
+                        )
+
+                    needs_primary_unload = bool(
+                        low_vram
+                        and _is_loopback(session.client.host)
+                        and any(
+                            str(profs[tp].get("base_url") or session.client.base_url).rstrip("/") != session.client.base_url.rstrip("/")
+                            for tp in b_targets
+                        )
+                    )
+                    if needs_primary_unload and not active_unloaded:
+                        if interactive:
+                            print(_c(DIM, f"  [GPU swap: unloading {session.client.model} before benchmark...]", color), flush=True)
+                        if session.client.base_url == primary_base_url and on_unload is not None:
+                            on_unload(session.client)
+                        else:
+                            stop_local_server(session.client, strata_profile=active_strata)
+                        active_unloaded = True
+                        time.sleep(0.3)
+
+                    bench_rows: List[Dict[str, Any]] = []
+                    bench_interrupted = False
+                    total_b = len(b_targets)
+                    for idx_b, tp in enumerate(b_targets, start=1):
+                        pcfg_b = profs[tp]
+                        b_base = str(pcfg_b.get("base_url") or session.client.base_url)
+                        b_key = str(pcfg_b.get("api_key") or session.client.api_key)
+                        b_model = str(pcfg_b.get("model") or session.client.model)
+                        b_effort = normalize_effort(pcfg_b.get("effort")) or "none"
+                        b_strata = str(pcfg_b.get("strata_profile") or "").strip() or None
+                        b_client = ColliderClient(base_url=b_base, api_key=b_key, model=b_model)
+                        b_temp_managed = None
+                        b_swapped = bool(
+                            low_vram
+                            and _is_loopback(b_client.host)
+                            and (b_client.base_url != session.client.base_url or active_unloaded)
+                        )
+                        print(
+                            f"\n{session.theme.style(session.theme.accent, f'◆ [{idx_b}/{total_b}] Bench: {tp} · {b_model}', color)}",
+                            flush=True,
+                        )
+                        row_b: Dict[str, Any] = {
+                            "profile": tp,
+                            "model": b_model,
+                            "status": "ok",
+                            "ttft_s": None,
+                            "total_s": None,
+                            "decode_tok_s": None,
+                            "prompt_tokens": None,
+                            "completion_tokens": None,
+                            "vram_mib": None,
+                            "ram_avail_gib": None,
+                            "content": "",
+                            "error": None,
+                        }
+                        try:
+                            if (
+                                _is_loopback(b_client.host)
+                                and not pcfg_b.get("no_autostart")
+                                and b_client.status(timeout=1.0) is None
+                            ):
+                                if b_strata:
+                                    if interactive:
+                                        print(_c(DIM, f"  [GPU swap: starting Strata profile {b_strata}...]", color), flush=True)
+                                    start_strata_profile(b_strata, b_client, quiet=not interactive)
+                                else:
+                                    b_temp_managed = ensure_local_server(
+                                        b_client,
+                                        autostart=True,
+                                        kv=str(pcfg_b.get("kv") or "auto"),
+                                        ctx=(str(pcfg_b["ctx"]) if pcfg_b.get("ctx") is not None else None),
+                                        no_spec=bool(pcfg_b.get("no_spec", False)),
+                                        low_vram=bool(pcfg_b.get("low_vram", low_vram)),
+                                        effort=b_effort,
+                                        quiet=not interactive,
+                                    )
+                            b_md = MarkdownStreamer(sys.stdout.write, enabled=(not session.raw_output and color), theme=session.theme)
+                            b_st = {"shown": False, "started": False, "t0": time.perf_counter(), "last": 0.0, "chars": 0}
+
+                            def _on_b_th(ch: str) -> None:
+                                if not ch:
+                                    return
+                                b_st["chars"] += len(ch)
+                                if not interactive:
+                                    return
+                                now_b = time.perf_counter()
+                                if not b_st["shown"] or (now_b - b_st["last"]) >= 0.3:
+                                    b_st["shown"] = True
+                                    b_st["last"] = now_b
+                                    dt_b = now_b - b_st["t0"]
+                                    est_b = max(1, b_st["chars"] // 4)
+                                    sys.stdout.write(_c(DIM, f"\r  ┊ running… {dt_b:.1f}s (~{est_b} tok)   ", color))
+                                    sys.stdout.flush()
+
+                            def _on_b_ct(ch: str) -> None:
+                                if not b_st["started"]:
+                                    b_st["started"] = True
+                                    if b_st["shown"] and interactive:
+                                        dt_b = time.perf_counter() - b_st["t0"]
+                                        sys.stdout.write(_c(DIM, f"\r  └ thought for {dt_b:.1f}s                  \n", color))
+                                        sys.stdout.flush()
+                                b_md.feed(ch)
+
+                            b_temp = 0.3
+                            if pcfg_b.get("temp") is not None:
+                                try:
+                                    b_temp = float(pcfg_b["temp"])
+                                except (TypeError, ValueError):
+                                    b_temp = 0.3
+                            b_max_tok = 6144
+                            if pcfg_b.get("max_tokens") is not None:
+                                try:
+                                    b_max_tok = max(512, int(pcfg_b["max_tokens"]))
+                                except (TypeError, ValueError):
+                                    b_max_tok = 6144
+                            b_kw: Dict[str, Any] = {
+                                "messages": [
+                                    {"role": "system", "content": bench_sys_msg},
+                                    {"role": "user", "content": bench_user_msg},
+                                ],
+                                "tools": None,
+                                "effort": b_effort,
+                                "temperature": b_temp,
+                                "max_tokens": b_max_tok,
+                                "on_thinking": _on_b_th,
+                                "on_content": _on_b_ct,
+                            }
+                            if pcfg_b.get("top_p") is not None:
+                                try:
+                                    b_kw["top_p"] = float(pcfg_b["top_p"])
+                                except (TypeError, ValueError):
+                                    pass
+                            b_res = b_client.stream_chat_completion(**b_kw)
+                            b_md.flush()
+                            b_content = str(b_res.get("content") or "")
+                            if b_content and not b_content.endswith("\n"):
+                                sys.stdout.write("\n")
+                            st_b = b_res.get("stats") or {}
+                            us_b = b_res.get("usage") or {}
+                            pt_b = int(st_b.get("prompt_tokens") or us_b.get("prompt_tokens") or 0)
+                            ct_b = int(st_b.get("completion_tokens") or us_b.get("completion_tokens") or 0)
+                            ttft_b = float(b_res["ttft_s"]) if b_res.get("ttft_s") is not None else None
+                            tot_b = float(b_res["total_s"]) if b_res.get("total_s") is not None else None
+                            tps_b = float(st_b.get("decode_tok_s") or 0.0)
+                            if tps_b <= 0.0 and ct_b >= 2 and tot_b is not None:
+                                dec_b = max(0.0, tot_b - (ttft_b or 0.0)) if (ttft_b is not None and tot_b > ttft_b) else tot_b
+                                if dec_b >= 0.05:
+                                    tps_b = ct_b / dec_b
+                            snap_b = read_gpu_ram_snapshot(cache_ttl=0.0)
+                            row_b.update(
+                                status=str(b_res.get("finish_reason") or "ok"),
+                                ttft_s=round(ttft_b, 2) if ttft_b is not None else None,
+                                total_s=round(tot_b, 2) if tot_b is not None else None,
+                                decode_tok_s=round(tps_b, 1) if tps_b > 0 else None,
+                                prompt_tokens=pt_b,
+                                completion_tokens=ct_b,
+                                vram_mib=(snap_b.get("vram_used_mib") if snap_b else None),
+                                ram_avail_gib=(snap_b.get("ram_avail_gib") if snap_b else None),
+                                content=b_content,
+                            )
+                            s_line_b = _format_stats_line(b_res, color)
+                            if s_line_b and (interactive or os.environ.get("COLLIDER_SHOW_STATS") == "1"):
+                                print(s_line_b)
+                        except KeyboardInterrupt:
+                            bench_interrupted = True
+                            row_b["status"] = "interrupted"
+                            print("\n" + _c(YELLOW, f"[benchmark interrupted during {tp}]", color))
+                        except Exception as exc:
+                            row_b["status"] = "error"
+                            row_b["error"] = str(exc)
+                            print(_c(RED, f"✗ Bench failed ({tp} @ {b_base}): {exc}", color))
+                        finally:
+                            if b_temp_managed is not None and b_temp_managed.process is not None:
+                                b_temp_managed.stop()
+                            elif b_swapped:
+                                stop_local_server(b_client, strata_profile=b_strata)
+                                if b_client.base_url == session.client.base_url:
+                                    active_unloaded = True
+                            b_client.close()
+                        bench_rows.append(row_b)
+                        if bench_interrupted:
+                            break
+
+                    session._last_bench = bench_rows
+                    if bench_rows:
+                        print(f"\n{session.theme.style(session.theme.accent, '◆ Benchmark Summary', color)}")
+                        print(format_bench_table(bench_rows))
+                        if b_out_path:
+                            out_p = Path(b_out_path).expanduser()
+                            if not out_p.is_absolute():
+                                out_p = Path(session.cwd) / out_p
+                            try:
+                                out_p.parent.mkdir(parents=True, exist_ok=True)
+                                as_j = out_p.suffix.lower() == ".json"
+                                rep_txt = format_bench_report(bench_rows, bench_user_msg, as_json=as_j)
+                                out_p.write_text(rep_txt, encoding="utf-8")
+                                print(_c(GREEN, f"✓ Saved benchmark report to {out_p} ({len(rep_txt.encode('utf-8'))} bytes).", color))
+                            except OSError as exc:
+                                print(_c(RED, f"✗ Could not write benchmark report: {exc}", color))
+                        if active_unloaded and interactive:
+                            print(_c(DIM, "  [Active model will reload on your next prompt.]", color))
+                        print()
                     continue
                 if cmd == "/context":
                     print(session.format_context_status(color=color))
