@@ -47,6 +47,7 @@ SLASH_COMMANDS: Tuple[SlashCommandSpec, ...] = (
     SlashCommandSpec("/fork", "[name]", "Branch this conversation into a new saved session", takes_arg=False),
     SlashCommandSpec("/test", "[cmd]", "Run project tests and optionally send failures to the model to fix", takes_arg=False),
     SlashCommandSpec("/ask", "<profile> [q]", "Get a second opinion from another profile without switching", takes_arg=True),
+    SlashCommandSpec("/feed-ask", "[note]", "Send the last /ask second opinion to the primary model to act on", takes_arg=False),
     SlashCommandSpec("/review", "[--staged|ref]", "Review current git diff, --staged diff, or diff against <ref>", takes_arg=False),
     SlashCommandSpec("/commit", "", "Draft a commit message from git diff and commit after approval", takes_arg=False),
     SlashCommandSpec("/ps", "", "List managed background processes", takes_arg=False),
@@ -62,6 +63,7 @@ SLASH_COMMANDS: Tuple[SlashCommandSpec, ...] = (
     SlashCommandSpec("/sessions", "[all|search q]", "List or search saved sessions", takes_arg=False),
     SlashCommandSpec("/export", "[path.md]", "Export this session transcript to Markdown", takes_arg=False),
     SlashCommandSpec("/status", "", "Query server health and KV cache telemetry"),
+    SlashCommandSpec("/gpu", "", "Show GPU VRAM, system RAM, and loaded local models"),
     SlashCommandSpec("/unload", "", "Unload the model from GPU / stop the local server"),
     SlashCommandSpec("/exit", "", "Quit Collider"),
 )
@@ -252,7 +254,7 @@ def get_completions(
     # 2. `@file` mention at the current token
     tok_start = max(before.rfind(" "), before.rfind("\t"), before.rfind("\n")) + 1
     token = before[tok_start:]
-    if token.startswith("@") and ":" not in token:
+    if token.startswith("@") and ":" not in token and "#" not in token:
         prefix = token[1:]
         raw_items = _workspace_candidates(cwd, prefix)
         items = [

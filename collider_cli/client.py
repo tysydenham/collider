@@ -302,6 +302,7 @@ class ColliderClient:
         tools: Optional[List[Dict[str, Any]]] = None,
         effort: str = "medium",
         temperature: float = 0.4,
+        top_p: Optional[float] = None,
         max_tokens: int = 16384,
         on_thinking: Optional[Callable[[str], None]] = None,
         on_content: Optional[Callable[[str], None]] = None,
@@ -314,6 +315,8 @@ class ColliderClient:
             "max_tokens": int(max_tokens),
             "stream": True,
         }
+        if top_p is not None:
+            payload["top_p"] = float(top_p)
         if effort:
             payload["reasoning_effort"] = effort
         if tools:
@@ -1336,3 +1339,146 @@ def ensure_local_server(
     raise RuntimeError(
         f"Timed out after {startup_timeout:.0f}s waiting for the server at {client.base_url}. Log: {log_path}"
     )
+
+
+_GPU_RAM_CACHE: Dict[str, Any] = {"ts": 0.0, "val": None}
+
+
+def read_gpu_ram_snapshot(*, cache_ttl: float = 2.0) -> Optional[Dict[str, Any]]:
+    """Return a lightweight local GPU VRAM + system RAM snapshot (cached for `cache_ttl` seconds).
+
+    Pure stdlib: probes `nvidia-smi` (if available) and `/proc/meminfo` (on Linux). Returns `None`
+    when neither GPU nor RAM telemetry is available.
+    """
+    now = time.monotonic()
+    if cache_ttl > 0 and (now - float(_GPU_RAM_CACHE.get("ts") or 0.0)) < cache_ttl and _GPU_RAM_CACHE.get("val") is not None:
+        return dict(_GPU_RAM_CACHE["val"])
+
+    snap: Dict[str, Any] = {}
+    if shutil.which("nvidia-smi"):
+        try:
+            proc = subprocess.run(
+                [
+                    "nvidia-smi",
+                    "--query-gpu=name,memory.used,memory.total,utilization.gpu",
+                    "--format=csv,noheader,nounits",
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=0.8,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                first = proc.stdout.strip().splitlines()[0]
+                parts = [p.strip() for p in first.split(",")]
+                if len(parts) >= 3:
+                    snap["gpu_name"] = parts[0]
+                    snap["vram_used_mib"] = int(float(parts[1]))
+                    snap["vram_total_mib"] = int(float(parts[2]))
+                    if len(parts) >= 4:
+                        try:
+                            snap["gpu_util"] = int(float(parts[3]))
+                        except ValueError:
+                            pass
+        except Exception:
+            pass
+
+    if sys.platform.startswith("linux"):
+        try:
+            info: Dict[str, int] = {}
+            with open("/proc/meminfo", "r", encoding="utf-8", errors="replace") as fh:
+                for ln in fh:
+                    cols = ln.split()
+                    if len(cols) >= 2 and cols[1].isdigit():
+                        info[cols[0].rstrip(":")] = int(cols[1])
+            total_kib = info.get("MemTotal", 0)
+            avail_kib = info.get("MemAvailable", info.get("MemFree", 0))
+            if total_kib > 0:
+                snap["ram_total_gib"] = round(total_kib / (1024 * 1024), 2)
+                snap["ram_avail_gib"] = round(avail_kib / (1024 * 1024), 2)
+                snap["ram_used_gib"] = round(max(0, total_kib - avail_kib) / (1024 * 1024), 2)
+        except OSError:
+            pass
+
+    if not snap:
+        return None
+    _GPU_RAM_CACHE["ts"] = now
+    _GPU_RAM_CACHE["val"] = dict(snap)
+    return snap
+
+
+def probe_local_profiles(
+    profiles: Dict[str, Dict[str, Any]],
+    *,
+    active_base_url: Optional[str] = None,
+    timeout: float = 0.4,
+) -> List[Dict[str, Any]]:
+    """Inspect configured loopback profile endpoints and report whether each is running/loaded."""
+    by_url: Dict[str, List[Tuple[str, Dict[str, Any]]]] = {}
+    for pname, pcfg in (profiles or {}).items():
+        if not isinstance(pcfg, dict):
+            continue
+        raw_base = str(pcfg.get("base_url") or "").strip()
+        if not raw_base:
+            continue
+        norm = normalize_base_url(raw_base)
+        by_url.setdefault(norm, []).append((pname, pcfg))
+    if active_base_url:
+        norm_act = normalize_base_url(active_base_url)
+        by_url.setdefault(norm_act, [])
+
+    rows: List[Dict[str, Any]] = []
+    for norm_url, members in sorted(by_url.items()):
+        c = ColliderClient(base_url=norm_url)
+        try:
+            if not _is_loopback(c.host):
+                continue
+            names = [m[0] for m in members]
+            if not _is_port_open(c.host, c.port):
+                rows.append({"base_url": norm_url, "profiles": names, "state": "stopped", "loaded_models": []})
+                continue
+            loaded: List[str] = []
+            kind = "server"
+            # Check llama-server router /models first
+            m_info = c.get_json("/models", timeout=timeout)
+            if isinstance(m_info, dict) and isinstance(m_info.get("data"), list):
+                saw_status = False
+                for item in m_info["data"]:
+                    if isinstance(item, dict) and isinstance(item.get("status"), dict):
+                        saw_status = True
+                        if str(item["status"].get("value") or "").lower() in ("loaded", "loading"):
+                            mid = str(item.get("id") or "").strip()
+                            if mid:
+                                loaded.append(mid)
+                if saw_status:
+                    kind = "llama-server"
+            if kind == "server":
+                ps_info = c.get_json("/api/ps", timeout=timeout)
+                if isinstance(ps_info, dict) and isinstance(ps_info.get("models"), list):
+                    kind = "ollama"
+                    for item in ps_info["models"]:
+                        if isinstance(item, dict):
+                            mn = str(item.get("name") or item.get("model") or "").strip()
+                            if mn:
+                                loaded.append(mn)
+            if kind == "server":
+                st = c.status(timeout=timeout)
+                if isinstance(st, dict):
+                    svc = str(st.get("service") or "").lower()
+                    kind = svc or ("fermion" if st.get("kv_label") else "openai")
+                    mn = str(st.get("model") or "").strip()
+                    if mn and st.get("loaded", True):
+                        loaded.append(mn)
+            state = "loaded" if loaded else "idle"
+            rows.append(
+                {
+                    "base_url": norm_url,
+                    "profiles": names,
+                    "kind": kind,
+                    "state": state,
+                    "loaded_models": loaded,
+                }
+            )
+        finally:
+            c.close()
+    return rows

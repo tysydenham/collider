@@ -20,7 +20,15 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from .client import ColliderClient, _is_loopback, ensure_local_server, start_strata_profile, stop_local_server
+from .client import (
+    ColliderClient,
+    _is_loopback,
+    ensure_local_server,
+    probe_local_profiles,
+    read_gpu_ram_snapshot,
+    start_strata_profile,
+    stop_local_server,
+)
 from .config import CustomCommand, save_user_config_updates, user_config_path
 from .hooks import HookRunner
 from .markdown import MarkdownStreamer
@@ -559,10 +567,14 @@ def _is_scratch_path(path: str, workspace: Optional[str] = None) -> bool:
 
 
 _MENTION_RE = re.compile(
-    r"(?:^|(?<=\s))@(?P<path>[^\s@,;\"'()<>]+?)(?::(?P<start>\d+)(?:-(?P<end>\d+))?)?(?=$|[\s,;)\]])"
+    r"(?:^|(?<=\s))@(?P<path>[^\s@,;\"'()<>#]+?)"
+    r"(?:(?::(?P<start>\d+)(?:-(?P<end>\d+)|\+(?P<count>\d+))?)|(?:#L(?P<hstart>\d+)(?:-L?(?P<hend>\d+))?))?"
+    r"(?=$|[\s,;)\]])"
 )
+_MENTION_SKIP_DIRS = frozenset({".git", ".venv", "venv", "node_modules", "__pycache__", ".mypy_cache", ".pytest_cache", ".tox"})
 MAX_MENTION_FILE_CHARS = 16000
 MAX_MENTION_TOTAL_CHARS = 48000
+MAX_MENTION_DIR_ENTRIES = 120
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
 IMAGE_MIME_TYPES = {
     ".png": "image/png",
@@ -595,7 +607,9 @@ def expand_mentions(text: str, cwd: str) -> Tuple[str, List[str], List[Dict[str,
 
     for m in _MENTION_RE.finditer(text):
         raw_path = m.group("path")
-        start_s, end_s = m.group("start"), m.group("end")
+        start_s = m.group("start") or m.group("hstart")
+        end_s = m.group("end") or m.group("hend")
+        count_s = m.group("count")
         p = Path(raw_path).expanduser()
         if not p.is_absolute():
             p = root / p
@@ -603,14 +617,6 @@ def expand_mentions(text: str, cwd: str) -> Tuple[str, List[str], List[Dict[str,
             resolved = p.resolve()
         except OSError:
             continue
-        if not resolved.is_file():
-            continue
-        start_ln = int(start_s) if start_s else None
-        end_ln = int(end_s) if end_s else (start_ln if start_ln is not None else None)
-        key = (str(resolved), start_ln, end_ln)
-        if key in seen:
-            continue
-        seen.add(key)
 
         try:
             disp = os.path.relpath(resolved, root)
@@ -618,6 +624,50 @@ def expand_mentions(text: str, cwd: str) -> Tuple[str, List[str], List[Dict[str,
                 disp = str(resolved)
         except ValueError:
             disp = str(resolved)
+
+        if resolved.is_dir():
+            key_d = (str(resolved), -1, -1)
+            if key_d in seen:
+                continue
+            seen.add(key_d)
+            entries: List[str] = []
+            try:
+                for child in sorted(resolved.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower())):
+                    if child.name in _MENTION_SKIP_DIRS:
+                        continue
+                    entries.append(child.name + ("/" if child.is_dir() else ""))
+                    if len(entries) >= MAX_MENTION_DIR_ENTRIES:
+                        break
+            except OSError:
+                continue
+            body_d = "\n".join(entries) if entries else "(empty directory)"
+            budget_d = min(MAX_MENTION_FILE_CHARS, MAX_MENTION_TOTAL_CHARS - total_chars)
+            if budget_d <= 0:
+                break
+            if len(body_d) > budget_d:
+                body_d = body_d[:budget_d] + f"\n[... truncated to {budget_d} chars ...]"
+            total_chars += len(body_d)
+            blocks.append(f'<dir path="{disp}/">\n{body_d}\n</dir>')
+            attached.append(f"{disp}/ ({len(entries)} entries)")
+            continue
+
+        if not resolved.is_file():
+            continue
+        start_ln = int(start_s) if start_s else None
+        if start_ln is not None and count_s:
+            end_ln: Optional[int] = start_ln + max(1, int(count_s)) - 1
+        elif end_s:
+            end_ln = int(end_s)
+        elif start_ln is not None:
+            end_ln = start_ln
+        else:
+            end_ln = None
+        if start_ln is not None and end_ln is not None and end_ln < start_ln:
+            start_ln, end_ln = end_ln, start_ln
+        key = (str(resolved), start_ln, end_ln)
+        if key in seen:
+            continue
+        seen.add(key)
 
         ext = resolved.suffix.lower()
         if ext in IMAGE_MIME_TYPES and start_ln is None:
@@ -1250,6 +1300,8 @@ class AgentSession:
         self._total_completion_tokens = 0
         self._tps_samples: List[float] = []
         self._last_decode_tps: float = 0.0
+        self._last_ask: Optional[Dict[str, Any]] = None
+        self.top_p: Optional[float] = None
         self._tool_counts: Dict[str, int] = {}
         self._undo_stack: List[List[Dict[str, Any]]] = []
         self._turn_history: List[Dict[str, Any]] = []
@@ -1960,6 +2012,10 @@ class AgentSession:
                 self.effort = eff
         if "temp" in profile and isinstance(profile["temp"], (int, float)):
             self.temperature = float(profile["temp"])
+        if "top_p" in profile and isinstance(profile["top_p"], (int, float)):
+            self.top_p = float(profile["top_p"])
+        else:
+            self.top_p = None
         if "max_tokens" in profile and isinstance(profile["max_tokens"], int) and profile["max_tokens"] > 0:
             self.max_tokens = int(profile["max_tokens"])
         if "max_steps" in profile and isinstance(profile["max_steps"], int) and profile["max_steps"] > 0:
@@ -2353,15 +2409,18 @@ class AgentSession:
         while True:
             try:
                 msgs = self.messages + extra
-                res = self.client.stream_chat_completion(
-                    messages=msgs,
-                    tools=tools_schema,
-                    effort=self.effort,
-                    temperature=self.temperature,
-                    max_tokens=self.max_tokens,
-                    on_thinking=on_th,
-                    on_content=on_ct,
-                )
+                call_kw: Dict[str, Any] = {
+                    "messages": msgs,
+                    "tools": tools_schema,
+                    "effort": self.effort,
+                    "temperature": self.temperature,
+                    "max_tokens": self.max_tokens,
+                    "on_thinking": on_th,
+                    "on_content": on_ct,
+                }
+                if self.top_p is not None:
+                    call_kw["top_p"] = self.top_p
+                res = self.client.stream_chat_completion(**call_kw)
                 st_info = res.get("stats") or {}
                 usage_info = res.get("usage") or {}
                 pt = int(st_info.get("prompt_tokens") or usage_info.get("prompt_tokens") or 0)
@@ -2981,6 +3040,16 @@ class AgentSession:
                 out.write("\n")
             if interactive or os.environ.get("COLLIDER_SHOW_STATS") == "1":
                 out.write(_format_stats_line(res, color) + "\n")
+                if interactive and self.context_window:
+                    pct_now = self.context_stats().get("percent_used")
+                    if pct_now is not None and pct_now >= 85.0:
+                        out.write(
+                            _c(
+                                YELLOW,
+                                f"  [context at {int(round(pct_now))}% — run /compact soon to keep earlier reads intact]\n",
+                                color,
+                            )
+                        )
             out.flush()
             self.messages.append({"role": "assistant", "content": content})
             return {"ok": True, "content": content, "tools": used_tools, "steps": step + 1, "response": res}
@@ -3009,6 +3078,7 @@ HELP_TEXT = (
     "  /fork [name]        Branch this conversation into a new saved session\n"
     "  /test [cmd]         Run project tests (auto-detected or test_cmd) with optional auto-fix\n"
     "  /ask <prof> [q]     Get a second opinion from another profile without switching\n"
+    "  /feed-ask [note]    Send the last /ask second opinion to the primary model to act on\n"
     "  /review [--staged|r] Review git diff (working tree, --staged, or against <ref>)\n"
     "  /commit             Draft a commit message from git diff and commit after confirmation\n"
     "  /ps                 List managed background processes\n"
@@ -3024,6 +3094,7 @@ HELP_TEXT = (
     "  /sessions [all|search q] List or search saved sessions\n"
     "  /export [path.md]   Export this session transcript to a Markdown file\n"
     "  /status             Query server health and KV cache telemetry\n"
+    "  /gpu                Show GPU VRAM, system RAM, and loaded local models\n"
     "  /unload             Unload the model from GPU / stop the local server\n"
     "  /exit               Quit Collider (also Ctrl-D, or Ctrl-C twice)"
 )
@@ -3060,6 +3131,7 @@ def run_agent_session(
     one_shot_prompt: Optional[str] = None,
     effort: str = "medium",
     temperature: float = 0.4,
+    top_p: Optional[float] = None,
     max_tokens: int = 16384,
     show_thinking: bool = True,
     system_prompt: Optional[str] = None,
@@ -3111,6 +3183,8 @@ def run_agent_session(
         session_created_at=(resumed_session.get("created_at") if resumed_session else None),
         initial_messages=(resumed_session.get("messages") if resumed_session else None),
     )
+    if top_p is not None:
+        session.top_p = float(top_p)
     color = _use_color(sys.stdout)
     if interactive is None:
         interactive = one_shot_prompt is None and sys.stdin.isatty()
@@ -3219,9 +3293,18 @@ def run_agent_session(
         st = session.context_stats()
         ctx_part = f"ctx {int(round(st['percent_used']))}%" if st.get("percent_used") is not None else f"~{st['estimated_tokens']} tok"
         tps_part = f" · {session._last_decode_tps:.1f} tok/s" if session._last_decode_tps > 0 else ""
+        vram_part = ""
+        gpu_snap = read_gpu_ram_snapshot(cache_ttl=2.5)
+        if gpu_snap and gpu_snap.get("vram_total_mib"):
+            used_m = int(gpu_snap.get("vram_used_mib") or 0)
+            tot_g = float(gpu_snap["vram_total_mib"]) / 1024.0
+            if used_m < 150:
+                vram_part = " · vram idle"
+            else:
+                vram_part = f" · vram {used_m / 1024.0:.1f}/{tot_g:.0f}G"
         plan_part = "[PLAN] · " if session.plan_mode else ""
         prof_part = f"{cur_profile} · " if cur_profile else ""
-        right = f"{plan_part}{ctx_part}{tps_part} · {prof_part}{session.client.model} · {session.effort} · {session.approval}"
+        right = f"{plan_part}{ctx_part}{tps_part}{vram_part} · {prof_part}{session.client.model} · {session.effort} · {session.approval}"
         return "/ commands · @ file · Ctrl-R history", right
 
     def _kill_provider(prefix: str) -> List[Tuple[str, str]]:
@@ -3761,7 +3844,12 @@ def run_agent_session(
                     alt_key = str(pcfg.get("api_key") or session.client.api_key)
                     alt_model = str(pcfg.get("model") or session.client.model)
                     alt_effort = normalize_effort(pcfg.get("effort")) or "none"
-                    ask_user_msg = session.build_ask_handoff(ask_q or None)
+                    ask_q_expanded = ask_q
+                    if ask_q:
+                        ask_q_expanded, ask_attached, _ask_imgs = expand_mentions(ask_q, session.cwd)
+                        if ask_attached and interactive:
+                            print(_c(DIM, f"  📎 attached {', '.join(ask_attached)}", color))
+                    ask_user_msg = session.build_ask_handoff(ask_q_expanded or None)
                     if ask_user_msg is None:
                         print(_c(YELLOW, "No assistant reply or staged diff yet — pass a question: /ask <profile> <question>", color))
                         continue
@@ -3808,12 +3896,29 @@ def run_agent_session(
                             f"\n{session.theme.style(session.theme.accent, f'◆ Second opinion ({target_prof} · {alt_model})', color)}"
                         )
                         alt_md = MarkdownStreamer(sys.stdout.write, enabled=(not session.raw_output and color), theme=session.theme)
-                        alt_state = {"thinking_shown": False, "content_started": False, "t0": time.perf_counter()}
+                        alt_state = {
+                            "thinking_shown": False,
+                            "content_started": False,
+                            "t0": time.perf_counter(),
+                            "last_draw": 0.0,
+                            "think_chars": 0,
+                        }
 
-                        def _on_alt_thinking(_chunk: str) -> None:
-                            if not alt_state["thinking_shown"] and interactive:
+                        def _on_alt_thinking(chunk: str) -> None:
+                            if not chunk:
+                                return
+                            alt_state["think_chars"] += len(chunk)
+                            if not interactive:
+                                return
+                            now_t = time.perf_counter()
+                            if not alt_state["thinking_shown"] or (now_t - alt_state["last_draw"]) >= 0.3:
                                 alt_state["thinking_shown"] = True
-                                sys.stdout.write(_c(DIM, "  ┊ reviewing…", color) + "\r")
+                                alt_state["last_draw"] = now_t
+                                dt_live = now_t - alt_state["t0"]
+                                est_tok = max(1, alt_state["think_chars"] // 4)
+                                sys.stdout.write(
+                                    _c(DIM, f"\r  ┊ reviewing… {dt_live:.1f}s (~{est_tok} tok)   ", color)
+                                )
                                 sys.stdout.flush()
 
                         def _on_alt_content(chunk: str) -> None:
@@ -3821,7 +3926,9 @@ def run_agent_session(
                                 alt_state["content_started"] = True
                                 if alt_state["thinking_shown"] and interactive:
                                     dt_t = time.perf_counter() - alt_state["t0"]
-                                    sys.stdout.write(_c(DIM, f"  └ thought for {dt_t:.1f}s   \n", color))
+                                    sys.stdout.write(
+                                        _c(DIM, f"\r  └ thought for {dt_t:.1f}s                  \n", color)
+                                    )
                                     sys.stdout.flush()
                             alt_md.feed(chunk)
 
@@ -3831,8 +3938,14 @@ def run_agent_session(
                                 alt_temp = float(pcfg["temp"])
                             except (TypeError, ValueError):
                                 alt_temp = 0.3
-                        alt_res = alt_client.stream_chat_completion(
-                            messages=[
+                        alt_max_tok = 6144
+                        if pcfg.get("max_tokens") is not None:
+                            try:
+                                alt_max_tok = max(512, int(pcfg["max_tokens"]))
+                            except (TypeError, ValueError):
+                                alt_max_tok = 6144
+                        alt_call_kw: Dict[str, Any] = {
+                            "messages": [
                                 {
                                     "role": "system",
                                     "content": (
@@ -3842,19 +3955,31 @@ def run_agent_session(
                                 },
                                 {"role": "user", "content": ask_user_msg},
                             ],
-                            tools=None,
-                            effort=alt_effort,
-                            temperature=alt_temp,
-                            max_tokens=6144,
-                            on_thinking=_on_alt_thinking,
-                            on_content=_on_alt_content,
-                        )
+                            "tools": None,
+                            "effort": alt_effort,
+                            "temperature": alt_temp,
+                            "max_tokens": alt_max_tok,
+                            "on_thinking": _on_alt_thinking,
+                            "on_content": _on_alt_content,
+                        }
+                        if pcfg.get("top_p") is not None:
+                            try:
+                                alt_call_kw["top_p"] = float(pcfg["top_p"])
+                            except (TypeError, ValueError):
+                                pass
+                        alt_res = alt_client.stream_chat_completion(**alt_call_kw)
                         alt_md.flush()
                         alt_content = str(alt_res.get("content") or "")
                         alt_thinking = str(alt_res.get("thinking") or "").strip()
                         if alt_content:
                             if not alt_content.endswith("\n"):
                                 sys.stdout.write("\n")
+                            session._last_ask = {
+                                "profile": target_prof,
+                                "model": alt_model,
+                                "question": ask_q,
+                                "content": alt_content,
+                            }
                         elif alt_thinking:
                             if alt_state["thinking_shown"] and interactive:
                                 sys.stdout.write("\n")
@@ -3869,6 +3994,12 @@ def run_agent_session(
                             if len(alt_thinking) > 2400:
                                 tail_th = "...\n" + tail_th
                             print(tail_th)
+                            session._last_ask = {
+                                "profile": target_prof,
+                                "model": alt_model,
+                                "question": ask_q,
+                                "content": tail_th,
+                            }
                         else:
                             print(
                                 _c(
@@ -3877,7 +4008,14 @@ def run_agent_session(
                                     color,
                                 )
                             )
+                        stats_str = _format_stats_line(alt_res, color)
+                        if stats_str and (interactive or os.environ.get("COLLIDER_SHOW_STATS") == "1"):
+                            print(stats_str)
+                        if interactive and session._last_ask:
+                            print(_c(DIM, "  Tip: run /feed-ask [instruction] to send this review to the active model.", color))
                         sys.stdout.flush()
+                    except KeyboardInterrupt:
+                        print("\n" + _c(YELLOW, f"[second opinion from {target_prof} interrupted]", color))
                     except Exception as exc:
                         print(_c(RED, f"✗ Second opinion failed ({target_prof} @ {alt_base}): {exc}", color))
                     finally:
@@ -4024,6 +4162,38 @@ def run_agent_session(
                     except OSError as exc:
                         print(_c(RED, f"✗ Could not export session: {exc}", color))
                     continue
+                if cmd == "/gpu":
+                    snap = read_gpu_ram_snapshot(cache_ttl=0.0)
+                    print()
+                    if snap and snap.get("vram_total_mib"):
+                        used_m = int(snap.get("vram_used_mib") or 0)
+                        tot_m = int(snap["vram_total_mib"])
+                        free_m = max(0, tot_m - used_m)
+                        pct_v = (used_m / tot_m * 100.0) if tot_m else 0.0
+                        bar_w = 20
+                        filled = min(bar_w, int(round((pct_v / 100.0) * bar_w)))
+                        bar = "█" * filled + "░" * (bar_w - filled)
+                        util_s = f" · util {snap['gpu_util']}%" if snap.get("gpu_util") is not None else ""
+                        print(f"  GPU:  {snap.get('gpu_name', 'NVIDIA GPU')}{util_s}")
+                        print(f"  VRAM: [{bar}] {used_m / 1024.0:.2f} / {tot_m / 1024.0:.2f} GiB ({pct_v:.0f}%, {free_m} MiB free)")
+                    else:
+                        print("  GPU:  (no NVIDIA GPU telemetry available)")
+                    if snap and snap.get("ram_total_gib"):
+                        print(
+                            f"  RAM:  {snap['ram_used_gib']:.2f} / {snap['ram_total_gib']:.2f} GiB used "
+                            f"({snap['ram_avail_gib']:.2f} GiB available)"
+                        )
+                    local_rows = probe_local_profiles(profs, active_base_url=session.client.base_url)
+                    if local_rows:
+                        print("  Local backends:")
+                        for row in local_rows:
+                            p_lbl = ", ".join(row["profiles"]) if row["profiles"] else "active"
+                            st_lbl = row["state"]
+                            mods = ", ".join(row["loaded_models"]) if row["loaded_models"] else "none"
+                            color_st = GREEN if st_lbl == "loaded" else (YELLOW if st_lbl == "idle" else DIM)
+                            print(f"    - {row['base_url']} ({p_lbl}): {_c(color_st, st_lbl, color)} · loaded: {mods}")
+                    print()
+                    continue
                 if cmd == "/unload":
                     msg = (
                         on_unload(session.client)
@@ -4105,6 +4275,24 @@ def run_agent_session(
                         )
                     else:
                         continue
+                elif cmd == "/feed-ask":
+                    if not session._last_ask or not session._last_ask.get("content"):
+                        print(_c(YELLOW, "No /ask second opinion recorded yet. Run `/ask <profile> [question]` first.", color))
+                        continue
+                    note_fa = text[len("/feed-ask"):].strip()
+                    fa = session._last_ask
+                    directive = (
+                        note_fa
+                        if note_fa
+                        else "Verify each concrete finding against the code, fix every real bug cleanly, and ignore any false alarms."
+                    )
+                    if interactive:
+                        print(_c(DIM, f"  [feeding {fa['profile']} ({fa['model']}) second opinion to {session.client.model}]", color))
+                    text = (
+                        f"Second opinion from `{fa['profile']}` ({fa['model']}):\n\n"
+                        f"{fa['content']}\n\n"
+                        f"Instruction: {directive}"
+                    )
                 elif cmd == "/review":
                     ref_arg = text[len("/review"):].strip() or None
                     diff_txt, label_or_err = gather_git_diff(session.cwd, ref=ref_arg)

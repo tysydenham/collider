@@ -516,6 +516,8 @@ def _apply_config(
         args.effort = cfg["effort"]
     if "temp" in cfg and isinstance(cfg["temp"], (int, float)) and can_set("temp"):
         args.temp = float(cfg["temp"])
+    if "top_p" in cfg and isinstance(cfg["top_p"], (int, float)):
+        args.top_p = float(cfg["top_p"])
     if "max_tokens" in cfg and isinstance(cfg["max_tokens"], int) and cfg["max_tokens"] > 0 and can_set("max_tokens"):
         args.max_tokens = cfg["max_tokens"]
     if "max_steps" in cfg and isinstance(cfg["max_steps"], int) and cfg["max_steps"] > 0 and can_set("max_steps"):
@@ -672,6 +674,7 @@ def _cmd_run(args) -> int:
             one_shot_prompt=prompt_text,
             effort=args.effort,
             temperature=float(args.temp),
+            top_p=getattr(args, "top_p", None),
             max_tokens=int(args.max_tokens),
             show_thinking=bool(args.show_thinking),
             system_prompt=args.system,
