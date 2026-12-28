@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from .config import find_repo_root, user_config_path
+from .config import find_repo_root, is_repo_trusted, user_config_path
 
 DEFAULT_HOOK_TIMEOUT = 15.0
 
@@ -85,9 +85,12 @@ def load_hooks(
     specs: List[HookSpec] = []
     seen_paths: set[str] = set()
     candidates: List[Tuple[str, Path]] = [("user", user_hooks)]
-    if root is not None and root != work:
-        candidates.append(("project", root / ".collider" / "hooks.json"))
-    candidates.append(("project", work / ".collider" / "hooks.json"))
+    # A repository's own hooks run shell commands, so they only load once the user trusts that repository
+    # (see `config.resolve_repo_trust`); user-level hooks always load.
+    if is_repo_trusted(work):
+        if root is not None and root != work:
+            candidates.append(("project", root / ".collider" / "hooks.json"))
+        candidates.append(("project", work / ".collider" / "hooks.json"))
 
     for source, path in candidates:
         real = str(path.resolve()) if path.exists() else str(path)

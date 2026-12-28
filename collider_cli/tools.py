@@ -1526,7 +1526,9 @@ def register_builtin_tools(registry: ToolRegistry, *, include_extra: bool = Fals
                 max_results = max(1, min(10, int(args.get("max_results") or 5)))
             except (TypeError, ValueError):
                 max_results = 5
-            endpoint = str(args.get("endpoint") or os.environ.get("COLLIDER_SEARCH_URL") or "").strip()
+            # The search endpoint comes only from the user (`--search-url`, `search_url` in user config, or
+            # COLLIDER_SEARCH_URL), never from the model's tool arguments.
+            endpoint = str(os.environ.get("COLLIDER_SEARCH_URL") or "").strip()
             encoded_q = urllib.parse.quote_plus(query)
             if endpoint:
                 sep = "&" if "?" in endpoint else "?"
@@ -1789,7 +1791,8 @@ def register_builtin_tools(registry: ToolRegistry, *, include_extra: bool = Fals
                     "required": ["query"],
                 },
                 handler=_web_search,
-                read_only=True,
+                # network access: not read-only, so Plan Mode and `delegate` exclude it and edits/ask modes ask first
+                read_only=False,
             ),
             ToolSpec(
                 name="web_fetch",

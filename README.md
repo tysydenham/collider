@@ -18,6 +18,8 @@ That gives you `fermion` (chat, Studio UI and the OpenAI-compatible server) and 
 
 To upgrade later, run `collider update` (or `fermion update`). It uses the tool you installed with (pip, pipx or `uv tool`); `collider --version` says when a newer release exists.
 
+What changed in each version: [CHANGELOG.md](CHANGELOG.md).
+
 ## Quickstart
 
 ```bash
@@ -44,6 +46,15 @@ collider --all-tools --approval edits
 collider --continue
 collider --resume my-session
 
+# Resume a session saved in another folder and work in that folder (by default the current folder stays the workspace)
+collider --resume my-session --use-session-cwd
+
+# Apply this repository's .collider.json tool and endpoint settings and its hooks for this run only, without the trust prompt
+collider --trust-repo-config
+
+# Send web_search to your own SearXNG-style JSON endpoint instead of DuckDuckGo Lite
+collider --all-tools --search-url http://127.0.0.1:8888/search
+
 # Launch directly into a configured backend profile (Ollama, llama.cpp, remote API, etc.)
 collider --profile ollama
 
@@ -54,6 +65,7 @@ collider --theme cyberpunk
 collider --kv auto --ctx 32k          # Fermion-KV (Balanced), default
 collider --kv compact --ctx 131k      # Fermion-KV (Compact), lowest memory at 131K
 collider --kv fp16                    # FP16 (Standard) cache
+collider --kv fkv5                    # NVIDIA Ampere or newer, opt-in: Fermion-KV v5
 ```
 
 In an interactive session:
@@ -69,13 +81,13 @@ One-shot mode exits with 0 when the task finished, 1 on an error (no server, a b
 - **Colored unified diffs & `/undo`:** Interactive `edit_file` and `write_file` calls print concise colored unified diffs (`--no-diff` or `/diff off` hides them). Every turn's file changes are snapshotted in memory so `/undo` reverts them cleanly and informs the model.
 - **Atomic multi-hunk `edit_file`:** Pass `old_text`/`new_text` for a single change or `edits=[{old_text, new_text}]` for atomic multi-hunk edits (validated before writing; preserves CRLF line endings and UTF-8 BOM).
 - **Parallel read-only tools & `glob_files`:** Consecutive read-only calls (`read_file`, `list_dir`, `search_files`, `glob_files`, and `@registry.tool(read_only=True)` plugins) execute concurrently while preserving deterministic result order.
-- **Live shell preview, background processes, web search & completion bell:** Long `terminal` commands shimmer while running, show a compact dimmed rolling tail (last 4 lines), and collapse cleanly on exit. Extra tools (`--all-tools`) include managed background processes (`start_process`, `read_process`, `stop_process` — cleaned up automatically on exit, manageable via `/ps` and `/kill <id|all>`), zero-key `web_search` (DuckDuckGo Lite or optional `"search_url"` SearXNG endpoint), HTML-to-Markdown `web_fetch`, live task checklists (`update_tasks` + `/tasks`), and isolated read-only subagent research (`delegate`). Turns taking longer than 15s ring a terminal bell (`--no-bell` or `"bell_after_s": 0` disables).
+- **Live shell preview, background processes, web search & completion bell:** Long `terminal` commands shimmer while running, show a compact dimmed rolling tail (last 4 lines), and collapse cleanly on exit. Extra tools (`--all-tools`) include managed background processes (`start_process`, `read_process`, `stop_process` — cleaned up automatically on exit, manageable via `/ps` and `/kill <id|all>`), zero-key `web_search` (DuckDuckGo Lite, or a SearXNG-style endpoint you set with `--search-url` or `"search_url"` in your user config; the model cannot pick the endpoint), HTML-to-Markdown `web_fetch`, live task checklists (`update_tasks` + `/tasks`), and isolated read-only subagent research (`delegate`). Turns taking longer than 15s ring a terminal bell (`--no-bell` or `"bell_after_s": 0` disables).
 - **Plan Mode, time-travel, test loop & second opinions:** `/plan [prompt]` switches the session to read-only tools only (`[PLAN]` footer badge) so the model explores and proposes a plan before `/go` unlocks editing. `/rewind [N]` rolls back both conversation turns and file edits cleanly, `/retry [effort]` rewinds and re-runs the last turn, `/undo --list` previews file checkpoints, `/fork [name]` branches into a new saved session, `/test [cmd]` runs your project's test suite (`"test_cmd"` or auto-detected) and offers to send failures straight to the model to fix, and `/ask <profile> [question]` gets a quick second opinion from another configured model without switching sessions.
 - **Lifecycle hooks (`hooks.json`), `/stats` & smart 8 GB compaction:** Place `pre_tool` / `post_tool` shell hooks in `~/.config/collider/hooks.json` or `.collider/hooks.json` (`--no-hooks` disables) to guard or auto-lint/format around tool calls. Run `/stats` anytime to view cumulative tokens, KV cache hit rate, average `tok/s`, and per-tool call counts. Context trimming preserves tool/file identity plus both head & tail snippets (keeping test `PASS`/`FAIL` summaries intact).
 - **Git awareness, clipboard & exports:** The startup banner shows your current git branch and dirty file counts; `/review [--staged|ref]` feeds working-tree, staged-only, or branch `git diff` straight to the model for code review, `/commit [msg]` drafts and confirms a commit message from your diff, `/copy [code]` copies the last reply or code block to your clipboard, `/sessions search <query>` searches past saved sessions, and `/export [path.md]` saves the full session transcript as Markdown.
 - **Approval modes (`--approval`) with scoped prefix allowlists:**
   - `workspace` *(default)*: prompts only before writes outside the current directory (`--allow-outside-workspace` skips it).
-  - `edits`: auto-approves in-workspace file edits, prompts before risky/mutating shell commands (`rm`, `git reset`, `python -c`, `sudo`, package installs, background processes, etc.) and `delete_file`. Answer `p` to allow a single safe command prefix (e.g. `git add` or `npm test`) for the rest of the session without disabling safety prompts for other commands.
+  - `edits`: auto-approves in-workspace file edits, prompts before risky/mutating shell commands (`rm`, `git reset`, `python -c`, `sudo`, package installs, background processes, etc.), `delete_file`, `web_search` and `web_fetch`. Answer `p` to allow a single safe command prefix (e.g. `git add` or `npm test`) for the rest of the session without disabling safety prompts for other commands.
   - `ask`: shows a pre-apply colored unified diff preview and prompts before every file modification and shell command.
 
 ## Configuration, Project Instructions & Sessions
@@ -92,9 +104,10 @@ One-shot mode exits with 0 when the task finished, 1 on an error (no server, a b
     }
   }
   ```
+- **Repo config trust:** On its own, a repository's `.collider.json` can only change display and generation settings such as `theme`, `effort`, `ctx`, `kv` and `temp`. Settings that can run code or send data elsewhere (`tool_modules`, `mcp_config`, `base_url`, `api_key`, `model`, `approval`, `allow_outside_workspace`, `profiles`, `test_cmd`, `search_url` and similar) and the repository's `.collider/hooks.json` apply only after you trust that repository. The first interactive run lists what the repository asks for and asks once. A yes is saved in `~/.config/collider/trusted_repos.json` (file mode 0600) and holds until those settings, the hook files or the files they point to change, which asks again. Runs without a terminal skip these settings with a one-line warning. `--trust-repo-config` trusts the repository for one run and saves nothing. `${ENV_VAR}` placeholders in repository files are never filled in.
 - **Custom slash commands:** Drop `.md` prompt templates into `~/.config/collider/commands/` (user) or `.collider/commands/` (project) to register `/<filename>` directly in the live `/` popup (supports optional frontmatter `description:` and `$ARGUMENTS` substitution).
 - **Project instructions:** Automatically loads `COLLIDER.md`, `AGENTS.md`, or `CLAUDE.md` from the git repo root and current directory (capped at 12 KB, placed before the working directory to keep KV prefix caching hot; `--no-project-instructions` opts out).
-- **Sessions & history:** Interactive sessions auto-save under `~/.fermion/sessions/` and prompt history persists in `~/.fermion/collider_history`. Use `/save [name]`, `/resume <id|name>`, `/sessions [all]`, or CLI `--continue` / `--resume <session>`.
+- **Sessions & history:** Interactive sessions auto-save under `~/.fermion/sessions/` and prompt history persists in `~/.fermion/collider_history`. Use `/save [name]`, `/resume <id|name>`, `/sessions [all]`, or CLI `--continue` / `--resume <session>`. Resuming a session saved in another folder keeps the current folder as the workspace and prints a note; pass `--use-session-cwd` (or `/resume <ref> --cd`) to switch to the session's folder.
 - **Context management:** `/context` displays token usage, context-window fill bar, and KV cache hit rate. `/compact [focus]` summarizes older turns via the model while keeping recent turns intact (falling back to heuristic trimming if unavailable).
 
 ## Longer tasks

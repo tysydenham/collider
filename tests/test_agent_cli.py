@@ -315,6 +315,19 @@ class TestToolLoop(unittest.TestCase):
             s.run_turn("x", out_stream=io.StringIO(), err_stream=io.StringIO())
             self.assertEqual(srv.chat_bodies()[0]["reasoning_effort"], "xhigh")
 
+    def test_tool_call_cut_by_token_limit_is_not_run(self):
+        with tempfile.TemporaryDirectory() as td:
+            Path(td, "marker.txt").write_text("x")
+            cut = {"tool_calls": [{"name": "list_dir", "arguments": '{"path": "./mark'}], "finish_reason": "length"}
+            with ScriptedServer([cut, {"content": "never asked"}]) as srv:
+                s = _session(srv, _registry(), cwd=td, max_tokens=5)
+                out = io.StringIO()
+                res = s.run_turn("what files?", out_stream=out, err_stream=out)
+                n_chat = len([r for r in srv.requests if r["path"] == "/v1/chat/completions"])
+        self.assertEqual(res["tools"], [])
+        self.assertIn("cut off a tool call (list_dir); it was not run", out.getvalue())
+        self.assertEqual(n_chat, 1)
+
     def test_length_finish_is_reported(self):
         with ScriptedServer([{"content": "partial", "finish_reason": "length"}]) as srv:
             s = _session(srv, None, max_tokens=5)

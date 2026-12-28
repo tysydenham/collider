@@ -576,6 +576,7 @@ class HTTPMCPServerBridge(_MCPBridgeBase):
         headers: Optional[Dict[str, str]] = None,
         timeout: Optional[float] = None,
         startup_timeout: Optional[float] = None,
+        expand_env: bool = True,
     ):
         super().__init__(name, timeout=timeout, startup_timeout=startup_timeout)
         self.url = url.strip()
@@ -586,7 +587,8 @@ class HTTPMCPServerBridge(_MCPBridgeBase):
         self._host = parsed.hostname
         self._port = parsed.port or (443 if self._scheme == "https" else 80)
         self._path = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
-        self.headers = {str(k): _expand_header_env(str(v)) for k, v in (headers or {}).items()}
+        # `${ENV_VAR}` in headers is filled in only for configs the user wrote, never for repository-supplied ones.
+        self.headers = {str(k): (_expand_header_env(str(v)) if expand_env else str(v)) for k, v in (headers or {}).items()}
         self._lock = threading.Lock()
         self._next_id = 1
         self._session_id: Optional[str] = None
@@ -882,8 +884,11 @@ def load_mcp_servers_from_config(
     registry: ToolRegistry,
     *,
     warn: Optional[Callable[[str], None]] = None,
+    expand_env: bool = True,
 ) -> List[_MCPBridgeBase]:
     """Load and attach all MCP servers declared in a standard `mcpServers` JSON file.
+
+    `expand_env=False` (repository-supplied configs) leaves `${ENV_VAR}` placeholders in headers as written.
 
     Supports both stdio servers (`"command"`, `"args"`, `"env"`, `"cwd"`) and Streamable HTTP / SSE
     servers (`"url"`, optional `"headers"`). Relative paths in `command`, `args` and `cwd` are resolved
@@ -940,6 +945,7 @@ def load_mcp_servers_from_config(
                         headers={str(k): str(v) for k, v in headers.items()},
                         timeout=_positive_float(cfg.get("timeout")),
                         startup_timeout=_positive_float(cfg.get("startupTimeout")),
+                        expand_env=expand_env,
                     )
                 except MCPError as exc:
                     warn(f"MCP server {name!r} skipped: {exc.reason}")

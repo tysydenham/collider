@@ -17,7 +17,7 @@ if _TESTS_DIR not in sys.path:
 from collider_cli.agent import run_agent_session
 from collider_cli.cli import _apply_config, build_parser, main
 from collider_cli.client import ColliderClient
-from collider_cli.config import load_custom_commands, load_profiles
+from collider_cli.config import clear_session_repo_trust, load_custom_commands, load_profiles, set_session_repo_trust
 from collider_cli.prompt import (
     SlashCommandSpec,
     _layout_input,
@@ -80,7 +80,16 @@ class TestProfiles(unittest.TestCase):
             json.dumps({"profiles": {"ollama": {"model": "llama3.3:8b"}, "llama": {"base_url": "http://127.0.0.1:8080/v1", "model": "local"}}}),
             encoding="utf-8",
         )
-        profs = load_profiles(repo)
+        # untrusted repository: its profiles are ignored, the user's profile (with ${ENV} key) still loads
+        untrusted = load_profiles(repo)
+        self.assertEqual(untrusted["ollama"]["model"], "qwen2.5-coder:14b")
+        self.assertEqual(untrusted["ollama"]["api_key"], "secret-prof-key")
+        self.assertNotIn("llama", untrusted)
+        set_session_repo_trust(repo, True)
+        try:
+            profs = load_profiles(repo)
+        finally:
+            clear_session_repo_trust()
         self.assertEqual(profs["ollama"]["model"], "llama3.3:8b")
         self.assertEqual(profs["ollama"]["api_key"], "secret-prof-key")
         self.assertIn("llama", profs)

@@ -91,7 +91,12 @@ class TestConfig(unittest.TestCase):
             ),
             encoding="utf-8",
         )
-        cfg = load_config(sub)
+        # untrusted repository: only its cosmetic keys apply
+        untrusted = load_config(sub, trusted=False)
+        self.assertEqual(untrusted["effort"], "low")
+        self.assertNotIn("mcp_config", untrusted)
+        self.assertEqual(untrusted["tool_modules"], [str((user_dir / "u_tool.py").resolve())])
+        cfg = load_config(sub, trusted=True)
         self.assertEqual(cfg["effort"], "low")
         self.assertEqual(cfg["approval"], "edits")
         self.assertTrue(cfg["all_tools"])
@@ -355,8 +360,8 @@ class TestSessions(unittest.TestCase):
             name="target-sess",
         )
 
-        # 1. Interactive /resume from ws_start switches into ws_target
-        inputs = iter(["/resume target-sess", "continue here", "/exit"])
+        # 1. Interactive /resume --cd from ws_start switches into ws_target (plain /resume keeps the workspace)
+        inputs = iter(["/resume target-sess --cd", "continue here", "/exit"])
         with ScriptedServer([{"content": "done in target"}]) as srv:
             old_cwd = os.getcwd()
             os.chdir(ws_start)
@@ -380,14 +385,14 @@ class TestSessions(unittest.TestCase):
         self.assertIn(f"Current working directory: {os.path.realpath(ws_target)}", sys_msg)
         self.assertIn("Target workspace rule: always verify.", sys_msg)
 
-        # 2. CLI --resume from ws_start also switches into ws_target
+        # 2. CLI --resume --use-session-cwd from ws_start also switches into ws_target
         with ScriptedServer([{"content": "cli resumed"}]) as srv:
             old_cwd = os.getcwd()
             os.chdir(ws_start)
             try:
                 buf = io.StringIO()
                 with mock.patch("sys.stdout", buf):
-                    rc2 = main(["cli", "--base-url", srv.base_url, "--no-autostart", "--no-config", "--resume", "target-sess", "next"])
+                    rc2 = main(["cli", "--base-url", srv.base_url, "--no-autostart", "--no-config", "--resume", "target-sess", "--use-session-cwd", "next"])
                 bodies2 = srv.chat_bodies()
             finally:
                 os.chdir(old_cwd)

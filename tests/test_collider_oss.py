@@ -8,6 +8,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -135,14 +136,20 @@ class TestColliderOSS(unittest.TestCase):
             self.assertEqual(args.effort, "medium")
         args_none = parser.parse_args(["cli", "--effort", "none"])
         self.assertEqual(args_none.effort, "none")
-        self.assertEqual(kv_display_label("auto"), "Fermion-KV (Balanced)")
-        self.assertEqual(kv_display_label("auto", ctx="32k"), "Fermion-KV (Balanced)")
-        self.assertEqual(kv_display_label("auto", ctx="65k"), "Fermion-KV (Balanced)")
-        self.assertEqual(kv_display_label("auto", ctx="98304"), "Fermion-KV (Compact)")
-        self.assertEqual(kv_display_label("auto", ctx="131k"), "Fermion-KV (Compact)")
-        self.assertEqual(resolve_kv_alias("auto", ctx="32k"), "auto")
-        self.assertEqual(resolve_kv_alias("auto", ctx="65k"), "auto")
-        self.assertEqual(resolve_kv_alias("auto", ctx="131k"), "compact")
+        # Apple silicon: `auto` picks the compact cache from 98,304 tokens.
+        with mock.patch.object(sys, "platform", "darwin"), mock.patch("platform.machine", return_value="arm64"):
+            self.assertEqual(kv_display_label("auto"), "Fermion-KV (Balanced)")
+            self.assertEqual(kv_display_label("auto", ctx="32k"), "Fermion-KV (Balanced)")
+            self.assertEqual(kv_display_label("auto", ctx="65k"), "Fermion-KV (Balanced)")
+            self.assertEqual(kv_display_label("auto", ctx="98304"), "Fermion-KV (Compact)")
+            self.assertEqual(kv_display_label("auto", ctx="131k"), "Fermion-KV (Compact)")
+            self.assertEqual(resolve_kv_alias("auto", ctx="32k"), "auto")
+            self.assertEqual(resolve_kv_alias("auto", ctx="65k"), "auto")
+            self.assertEqual(resolve_kv_alias("auto", ctx="131k"), "compact")
+        # NVIDIA (Linux): `auto` stays `auto`; the server picks BF16 or 4-bit by what fits.
+        with mock.patch.object(sys, "platform", "linux"), mock.patch("platform.machine", return_value="x86_64"):
+            self.assertEqual(resolve_kv_alias("auto", ctx="131k"), "auto")
+        self.assertEqual(resolve_kv_alias("fkv5", ctx="131k"), "fkv5")
         self.assertEqual(resolve_kv_alias("compact", ctx="32k"), "compact")
         self.assertEqual(resolve_kv_alias("fp16", ctx="131k"), "fp16")
         self.assertEqual(kv_display_label("compact"), "Fermion-KV (Compact)")
@@ -151,7 +158,7 @@ class TestColliderOSS(unittest.TestCase):
         # Ensure zero internal codenames appear in any --help output
         for name, subp in parser._subparsers._group_actions[0].choices.items():
             h = subp.format_help()
-            allowed_kv = {"auto", "compact", "balanced", "fp16"}
+            allowed_kv = {"auto", "compact", "balanced", "fp16", "fkv5"}
             kv_act = [a for a in subp._actions if "--kv" in a.option_strings]
             if kv_act and kv_act[0].choices:
                 self.assertEqual(set(kv_act[0].choices), allowed_kv)

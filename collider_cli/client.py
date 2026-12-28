@@ -20,11 +20,13 @@ DEFAULT_BASE_URL = "http://127.0.0.1:8000/v1"
 DEFAULT_API_KEY = "fermion-local"
 DEFAULT_MODEL = "neutrino-2"
 
-KV_PUBLIC_CHOICES = ("auto", "compact", "balanced", "fp16")
+KV_PUBLIC_CHOICES = ("auto", "compact", "balanced", "fp16", "fkv5")
 KV_AUTO_COMPACT_MIN_CTX = 98304
 
 _KV_LABELS = {
     "auto": "Fermion-KV (Balanced)",
+    "4bit": "Fermion-KV 4-bit",
+    "fkv5": "Fermion-KV v5",
     "compact": "Fermion-KV (Compact)",
     "balanced": "Fermion-KV (Balanced)",
     "fp16": "FP16 (Standard)",
@@ -64,11 +66,13 @@ def parse_ctx_tokens(spec: Optional[str]) -> Optional[int]:
 
 
 def resolve_kv_alias(kv_alias: str = "auto", ctx: Optional[str] = None) -> str:
-    """Resolve context-aware `--kv` alias: `auto` picks `compact` at >= 98,304 tokens (131K)."""
+    """Resolve context-aware `--kv` alias: on Apple silicon `auto` picks `compact` at >= 98,304 tokens (131K)."""
+    import platform
+
     key = str(kv_alias or "auto").strip().lower()
     if key not in KV_PUBLIC_CHOICES:
         raise ValueError(f"Unknown --kv mode {kv_alias!r}. Valid choices: {', '.join(KV_PUBLIC_CHOICES)}")
-    if key == "auto":
+    if key == "auto" and sys.platform == "darwin" and platform.machine().lower() == "arm64":
         ctx_tok = parse_ctx_tokens(ctx)
         if ctx_tok is not None and ctx_tok >= KV_AUTO_COMPACT_MIN_CTX:
             return "compact"
@@ -81,7 +85,7 @@ def kv_display_label(kv_alias: str, ctx: Optional[str] = None) -> str:
 
 
 def local_cache_label(kv_alias: str, ctx: Optional[str] = None) -> str:
-    """The cache `fermion serve` will really use on this machine (Apple silicon: Fermion-KV; NVIDIA: BF16 or 4-bit)."""
+    """The cache `fermion serve` will really use on this machine (Apple silicon: Fermion-KV; NVIDIA: BF16, 4-bit, or opt-in fkv5 3.48b)."""
     import platform
 
     if sys.platform == "darwin" and platform.machine().lower() == "arm64":
@@ -89,7 +93,9 @@ def local_cache_label(kv_alias: str, ctx: Optional[str] = None) -> str:
     key = str(kv_alias or "auto").strip().lower()
     if key == "fp16":
         return "BF16 cache"
-    if key in ("compact", "balanced"):
+    if key == "fkv5":
+        return "Fermion-KV v5 cache"
+    if key in ("4bit", "compact", "balanced"):
         return "Fermion-KV 4-bit cache"
     return "BF16 or Fermion-KV 4-bit cache (whichever fits the GPU)"
 

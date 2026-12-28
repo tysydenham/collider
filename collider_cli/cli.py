@@ -30,7 +30,7 @@ from .client import (
     stop_local_server,
     unload_other_local_profiles,
 )
-from .config import load_config, load_custom_commands, load_profiles, load_project_instructions
+from .config import load_config, load_custom_commands, load_profiles, load_project_instructions, resolve_repo_trust
 from .hooks import load_hooks
 from .mcp import MCPServerBridge, load_mcp_servers_from_config
 from .sessions import latest_session, load_session
@@ -60,6 +60,7 @@ def _build_registry(
     all_tools: bool,
     tool_modules: List[str],
     mcp_config: Optional[str],
+    mcp_expand_env: bool = True,
 ) -> tuple[Optional[ToolRegistry], List[MCPServerBridge]]:
     bridges: List[MCPServerBridge] = []
     if no_tools and not tool_modules and not mcp_config:
@@ -70,7 +71,7 @@ def _build_registry(
     for mod in tool_modules:
         reg.load_plugin_module(mod)
     if mcp_config:
-        bridges.extend(load_mcp_servers_from_config(mcp_config, reg))
+        bridges.extend(load_mcp_servers_from_config(mcp_config, reg, expand_env=mcp_expand_env))
     return reg, bridges
 
 
@@ -96,10 +97,9 @@ def _add_shared_args(p: argparse.ArgumentParser) -> None:
         choices=list(KV_PUBLIC_CHOICES),
         help=(
             "KV cache mode when auto-starting `fermion serve`: "
-            "auto (context-aware default: Fermion-KV Balanced for 32K/65K, Compact at 131K), "
-            "compact (Fermion-KV Compact for ultra-low RAM), balanced (Fermion-KV Balanced), "
-            "fp16 (standard uncompressed FP16). NVIDIA GPUs: auto picks BF16 or the 4-bit Fermion-KV cache by what fits "
-            "GPU memory (the context, then more conversations at once); compact and balanced always use the 4-bit cache"
+            "auto (default; Apple silicon: Balanced for 32K/65K, Compact at 131K; NVIDIA: BF16 or 4-bit), "
+            "compact, balanced, fp16 (standard uncompressed BF16/FP16), fkv5 (opt-in, NVIDIA Ampere or newer: "
+            "Fermion-KV v5, 17%% smaller than the 4-bit cache)"
         ),
     )
     p.add_argument(
@@ -211,6 +211,25 @@ def _add_shared_args(p: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Do not load pre/post-tool shell hooks from hooks.json",
     )
+    p.add_argument(
+        "--trust-repo-config",
+        action="store_true",
+        help=(
+            "Apply this repository's .collider.json endpoint/tool/approval settings and .collider/hooks.json "
+            "for this run without asking (by default they need a one-time interactive trust)"
+        ),
+    )
+    p.add_argument(
+        "--search-url",
+        default=None,
+        metavar="URL",
+        help="Search endpoint for the web_search tool (SearXNG-style JSON API; default DuckDuckGo Lite)",
+    )
+    p.add_argument(
+        "--use-session-cwd",
+        action="store_true",
+        help="With --resume/--continue, switch the workspace to the folder the session was saved in",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -276,6 +295,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_stop.add_argument("--model", default=os.environ.get("COLLIDER_MODEL") or DEFAULT_MODEL)
     p_stop.add_argument("--profile", default=None, metavar="NAME", help="Use a named backend profile from config")
     p_stop.add_argument("--no-config", action="store_true", help="Ignore config files")
+    p_stop.add_argument("--trust-repo-config", action="store_true",
+                        help="Apply this repository's .collider.json backend settings without asking")
     p_stop.add_argument("--json", action="store_true")
 
     return ap
@@ -434,6 +455,22 @@ def _cmd_doctor(args) -> int:
     return 0 if all_ok else 1
 
 
+def _stdin_is_interactive() -> bool:
+    try:
+        return bool(sys.stdin and sys.stdin.isatty() and sys.stderr and sys.stderr.isatty())
+    except (AttributeError, ValueError):
+        return False
+
+
+def _ask_on_tty(question: str) -> str:
+    sys.stderr.write(question)
+    sys.stderr.flush()
+    line = sys.stdin.readline()
+    if not line:
+        raise EOFError
+    return line
+
+
 def _explicit_cli_dests(parser: argparse.ArgumentParser, raw: List[str], cmd: str) -> set[str]:
     """Return destination names for CLI flags explicitly passed in `raw`."""
     sub = None
@@ -466,11 +503,21 @@ def _apply_config(
     cwd: Optional[str] = None,
 ) -> None:
     """Apply user/project config values with precedence: CLI > env > project config > user config > defaults."""
+    if getattr(args, "search_url", None):
+        os.environ["COLLIDER_SEARCH_URL"] = str(args.search_url).strip()
     if getattr(args, "no_config", False):
         if getattr(args, "profile", None):
             raise RuntimeError(f"Cannot use --profile {args.profile!r} together with --no-config.")
         return
-    cfg = load_config(cwd or os.getcwd())
+    work = cwd or os.getcwd()
+    resolve_repo_trust(
+        work,
+        trust_flag=bool(getattr(args, "trust_repo_config", False)),
+        interactive=_stdin_is_interactive(),
+        ask=_ask_on_tty,
+    )
+    cfg = load_config(work)
+    repo_keys = set(cfg.pop("_repo_keys", []) or [])
     selected_profile = getattr(args, "profile", None) or cfg.get("default_profile")
     profs = cfg.get("profiles") if isinstance(cfg.get("profiles"), dict) else {}
     if selected_profile:
@@ -548,6 +595,8 @@ def _apply_config(
         args.allow_outside_workspace = cfg["allow_outside_workspace"]
     if "mcp_config" in cfg and isinstance(cfg["mcp_config"], str) and can_set("mcp_config"):
         args.mcp_config = cfg["mcp_config"]
+        # repository-supplied MCP configs never get `${ENV_VAR}` filled in
+        args.mcp_config_from_repo = "mcp_config" in repo_keys
     if "project_instructions" in cfg and isinstance(cfg["project_instructions"], bool) and can_set("no_project_instructions"):
         args.no_project_instructions = not cfg["project_instructions"]
     if "tool_modules" in cfg and isinstance(cfg["tool_modules"], list):
@@ -596,11 +645,28 @@ def _cmd_run(args) -> int:
             if resumed is None:
                 raise RuntimeError(f"No saved session found for {os.getcwd()}.")
 
+        # The workspace (the folder tools may change without asking) is the folder Collider was started in.
+        # A session saved in another folder only moves it there with --use-session-cwd.
         workspace_cwd = os.getcwd()
         if resumed and resumed.get("cwd"):
             rec_cwd = str(resumed["cwd"]).strip()
-            if rec_cwd and os.path.isdir(rec_cwd):
-                workspace_cwd = os.path.realpath(rec_cwd)
+            if rec_cwd and os.path.realpath(rec_cwd) != os.path.realpath(workspace_cwd):
+                if getattr(args, "use_session_cwd", False) and os.path.isdir(rec_cwd):
+                    workspace_cwd = os.path.realpath(rec_cwd)
+                    print(f"[collider] Workspace switched to the session's folder: {workspace_cwd}", file=sys.stderr)
+                    if not getattr(args, "no_config", False):
+                        resolve_repo_trust(
+                            workspace_cwd,
+                            trust_flag=bool(getattr(args, "trust_repo_config", False)),
+                            interactive=_stdin_is_interactive(),
+                            ask=_ask_on_tty,
+                        )
+                else:
+                    print(
+                        f"[collider] Note: this session was saved in {rec_cwd}; the workspace stays {workspace_cwd} "
+                        "(pass --use-session-cwd to switch).",
+                        file=sys.stderr,
+                    )
 
         proj_text = None
         proj_sources: List[str] = []
@@ -616,6 +682,7 @@ def _cmd_run(args) -> int:
             all_tools=bool(args.all_tools),
             tool_modules=list(args.tool_module or []),
             mcp_config=args.mcp_config,
+            mcp_expand_env=not bool(getattr(args, "mcp_config_from_repo", False)),
         )
         initial_strata = getattr(args, "strata_profile", None)
         if (

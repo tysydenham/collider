@@ -19,6 +19,7 @@ if _TESTS_DIR not in sys.path:
 from collider_cli.agent import AgentSession, run_agent_session
 from collider_cli.cli import build_parser
 from collider_cli.client import ColliderClient
+from collider_cli.config import clear_session_repo_trust, set_session_repo_trust
 from collider_cli.hooks import HookRunner, HookSpec, load_hooks
 from collider_cli.tools import ToolRegistry, parse_ddg_lite_html, register_builtin_tools
 
@@ -46,7 +47,14 @@ class TestLifecycleHooks(unittest.TestCase):
                 encoding="utf-8",
             )
             with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(xdg)}):
-                runner = load_hooks(cwd=proj)
+                untrusted = load_hooks(cwd=proj)
+                set_session_repo_trust(proj, True)
+                try:
+                    runner = load_hooks(cwd=proj)
+                finally:
+                    clear_session_repo_trust()
+            # a repository's own hooks only load once that repository is trusted
+            self.assertEqual([h.source for h in untrusted.hooks], ["user"])
             self.assertTrue(runner.active)
             self.assertEqual(len(runner.hooks), 2)
             self.assertEqual(runner.hooks[0].source, "user")

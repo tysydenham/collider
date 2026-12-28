@@ -1320,6 +1320,7 @@ class AgentSession:
         self._custom_system_prompt = system_prompt
         self._project_instructions = project_instructions
         self._last_resume_cwd_change: Tuple[Optional[str], Optional[str]] = (None, None)
+        self._last_resume_other_cwd: Optional[str] = None
         self.system_prompt = build_system_prompt(
             self.cwd,
             system_prompt,
@@ -1378,6 +1379,8 @@ class AgentSession:
             )
 
     _WRITE_TOOLS = {"write_file": ("path",), "edit_file": ("path",), "delete_file": ("path",), "move_file": ("src", "dst")}
+    # Built-in tools that reach the network: asked for in `edits`/`ask` modes, like `curl`/`wget` in the terminal.
+    _NETWORK_TOOLS = ("web_search", "web_fetch")
 
     def _is_outside(self, raw_path: str, base: Optional[str] = None) -> Optional[str]:
         """The resolved path when it is outside the workspace (symlinks followed), else None."""
@@ -1396,7 +1399,7 @@ class AgentSession:
             return []
         if not isinstance(a, dict):
             return []
-        if fn_name == "terminal" and self.registry is not None and getattr(self.registry.get("terminal"), "source", "") == "builtin":
+        if fn_name in ("terminal", "start_process") and self.registry is not None and getattr(self.registry.get(fn_name), "source", "") == "builtin":
             cmd = a.get("command")
             if not isinstance(cmd, str):
                 return []
@@ -1458,6 +1461,9 @@ class AgentSession:
             if risk or fn_name == "start_process":
                 return f"run shell command ({risk or 'background process'}): {cmd[:120]}"
             return None
+        if fn_name in self._NETWORK_TOOLS:
+            target = a.get("url") or a.get("query") or ""
+            return f"network request ({fn_name}): {str(target)[:120]}"
         if fn_name == "delete_file" and self.approval in ("edits", "ask"):
             target = a.get("path") or "file"
             return f"delete_file on {target}"
@@ -2119,15 +2125,22 @@ class AgentSession:
         self.session_created_at = rec.get("created_at")
         return rec
 
-    def load_from_record(self, record: Dict[str, Any]) -> Dict[str, Any]:
-        """Replace current conversation messages with a previously saved session record."""
+    def load_from_record(self, record: Dict[str, Any], *, switch_cwd: bool = False) -> Dict[str, Any]:
+        """Replace current conversation messages with a previously saved session record.
+
+        The workspace stays the current folder; `switch_cwd=True` (`/resume <ref> --cd`) moves it to the
+        folder the session was saved in. A differing saved folder is reported in `_last_resume_other_cwd`.
+        """
         switched_cwd: Optional[str] = None
         missing_cwd: Optional[str] = None
+        self._last_resume_other_cwd = None
         rec_cwd = str(record.get("cwd") or "").strip()
         if rec_cwd:
             if os.path.isdir(rec_cwd):
                 target = os.path.realpath(rec_cwd)
-                if target != os.path.realpath(self.cwd):
+                if target != os.path.realpath(self.cwd) and not switch_cwd:
+                    self._last_resume_other_cwd = target
+                elif target != os.path.realpath(self.cwd):
                     self.cwd = target
                     if self._custom_system_prompt is None:
                         proj_text, _ = load_project_instructions(self.cwd)
@@ -2951,6 +2964,20 @@ class AgentSession:
                     res = dict(res, content="")
                     write_content(_c(YELLOW, "[Collider stopped this turn: the model kept asking for tools after it was "
                                              "told to answer. Ask again, or rephrase the task.]", color))
+            if res.get("finish_reason") == "length" and tcs:
+                # a call the token limit cut off has unfinished arguments: never run it (a guess at the missing part
+                # could act on the wrong thing)
+                def _whole(tc: Dict[str, Any]) -> bool:
+                    try:
+                        json.loads((tc.get("function") or {}).get("arguments") or "")
+                        return True
+                    except (TypeError, ValueError):
+                        return False
+                cut = [tc for tc in tcs if not _whole(tc)]
+                if cut:
+                    tcs = [tc for tc in tcs if _whole(tc)]
+                    names = ", ".join(str((tc.get("function") or {}).get("name", "")) for tc in cut)
+                    write_content(_c(YELLOW, f"[The token limit cut off a tool call ({names}); it was not run.]", color))
             text_calls: List[Dict[str, Any]] = []
 
             if holding and content:
@@ -4872,8 +4899,13 @@ def run_agent_session(
                     continue
                 if cmd == "/resume":
                     ref = text[len("/resume"):].strip()
+                    want_cd = False
+                    ref_parts = ref.split()
+                    if "--cd" in ref_parts:
+                        want_cd = True
+                        ref = " ".join(t for t in ref_parts if t != "--cd")
                     if not ref:
-                        print("Usage: /resume <id|name>  (run /sessions all to list all workspaces)")
+                        print("Usage: /resume <id|name> [--cd]  (--cd switches to the session's folder; /sessions all lists all workspaces)")
                         recent = _resume_completion_items(session.cwd, "", limit=8)
                         if recent:
                             print("Recent sessions:")
@@ -4882,7 +4914,7 @@ def run_agent_session(
                         continue
                     try:
                         rec = load_session(ref, cwd=session.cwd)
-                        session.load_from_record(rec)
+                        session.load_from_record(rec, switch_cwd=want_cd)
                         switched_cwd, missing_cwd = session._last_resume_cwd_change
                         label = rec.get("name") or rec.get("id")
                         turns = sum(1 for m in session.messages if m.get("role") == "user")
@@ -4893,6 +4925,9 @@ def run_agent_session(
                             print(_c(DIM, f"  Workspace switched: {switched_cwd}", color))
                         elif missing_cwd:
                             print(_c(YELLOW, f"  Note: saved workspace not found ({missing_cwd}); staying in {session.cwd}", color))
+                        elif session._last_resume_other_cwd:
+                            print(_c(YELLOW, f"  Note: this session was saved in {session._last_resume_other_cwd}; the workspace "
+                                             f"stays {session.cwd} (use /resume {ref} --cd to switch)", color))
                         recap = format_resume_summary(session, rec, color=color)
                         if recap:
                             print(recap)

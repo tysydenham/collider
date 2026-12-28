@@ -19,7 +19,7 @@ from .sessions import export_session_markdown, latest_session, list_sessions, lo
 from .theme import THEME_CHOICES, Theme, get_theme, gradient_rule, gradient_text, shimmer_text
 from .tools import ToolRegistry, ToolSpec, html_to_markdown, parse_ddg_lite_html, register_builtin_tools
 
-__version__ = "1.0.13"
+__version__ = "1.0.15"
 
 __all__ = [
     "__version__",
