@@ -562,6 +562,80 @@ class TestGpuUnloadAndShutdown(unittest.TestCase):
             self.assertIn("qwen4 second opinion", txt)
             self.assertIn("back on primary", txt)
 
+    def test_orochi_autostart_and_pid_stop(self):
+        from collider_cli.client import find_local_orochi_pid, _parse_ctx_tokens
+
+        self.assertEqual(_parse_ctx_tokens("16k"), 16384)
+        self.assertEqual(_parse_ctx_tokens("8k"), 8192)
+        self.assertEqual(_parse_ctx_tokens("32768"), 32768)
+
+        with tempfile.TemporaryDirectory() as td:
+            model_file = Path(td) / "Muse-Glimmer.gguf"
+            model_file.write_bytes(b"GGUF")
+            port = _free_port()
+            captured: dict = {}
+
+            class _FakeProc:
+                pid = 23456
+
+                def poll(self):
+                    return None
+
+            def fake_popen(cmd, **kw):
+                captured["cmd"] = list(cmd)
+                captured["env"] = kw.get("env") or {}
+                return _FakeProc()
+
+            client = ColliderClient(base_url=f"http://127.0.0.1:{port}/v1", model="Muse-Glimmer.gguf")
+            with mock.patch.dict(os.environ, {"FERMION_HOME": td}), \
+                 mock.patch.object(ColliderClient, "status", side_effect=[None, {"status": "ok", "model": "Muse-Glimmer.gguf"}]), \
+                 mock.patch("collider_cli.client._is_port_open", return_value=False), \
+                 mock.patch("collider_cli.client.find_orochi_command", return_value=["/usr/local/bin/orochi"]), \
+                 mock.patch("collider_cli.client.subprocess.Popen", side_effect=fake_popen):
+                managed = ensure_local_server(
+                    client,
+                    autostart=True,
+                    ctx="16k",
+                    orochi_model=str(model_file),
+                    orochi_vram_cap_mb=7000,
+                    quiet=True,
+                    startup_timeout=5.0,
+                )
+                pid_file = Path(td) / "studio" / f"orochi_{port}.pid"
+                self.assertTrue(pid_file.exists())
+                self.assertEqual(pid_file.read_text().strip(), "23456")
+                managed.process = None
+                managed._unlink_pid_file()
+                self.assertFalse(pid_file.exists())
+
+            self.assertEqual(
+                captured["cmd"],
+                ["/usr/local/bin/orochi", "run", str(model_file), "--port", str(port), "--ctx", "16384"],
+            )
+            self.assertEqual(captured["env"].get("OROCHI_VRAM_CAP_MB"), "7000")
+
+            # Verify stop_local_server cleanly terminates a real Orochi-named subprocess via PID file
+            fake_bin = Path(td) / "orochi"
+            fake_bin.write_text(f"#!{sys.executable}\nimport time; time.sleep(60)\n", encoding="utf-8")
+            fake_bin.chmod(0o755)
+            proc = subprocess.Popen([str(fake_bin), "run", str(model_file), "--port", str(port)], start_new_session=(os.name == "posix"))
+            try:
+                studio = Path(td) / "studio"
+                studio.mkdir(parents=True, exist_ok=True)
+                pid_file = studio / f"orochi_{port}.pid"
+                pid_file.write_text(f"{proc.pid}\n", encoding="utf-8")
+                with mock.patch.dict(os.environ, {"FERMION_HOME": td}):
+                    self.assertEqual(find_local_orochi_pid(port), proc.pid)
+                    res = stop_local_server(client, stop_fermion=False, unload_ollama=False)
+                self.assertTrue(res["stopped"])
+                self.assertEqual(res["kind"], "orochi")
+                proc.wait(timeout=3.0)
+                self.assertFalse(pid_file.exists())
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=3.0)
+
 
 if __name__ == "__main__":
     unittest.main()

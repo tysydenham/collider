@@ -559,6 +559,12 @@ def _apply_config(
         args.unload_on_exit = cfg["unload_on_exit"]
     if "strata_profile" in cfg and isinstance(cfg["strata_profile"], str) and cfg["strata_profile"].strip():
         args.strata_profile = cfg["strata_profile"].strip()
+    if "orochi_model" in cfg and isinstance(cfg["orochi_model"], str) and cfg["orochi_model"].strip():
+        args.orochi_model = cfg["orochi_model"].strip()
+    if "orochi_vram_cap_mb" in cfg and isinstance(cfg["orochi_vram_cap_mb"], (int, float)) and cfg["orochi_vram_cap_mb"] > 0:
+        args.orochi_vram_cap_mb = int(cfg["orochi_vram_cap_mb"])
+    if "orochi_vram_reserve" in cfg and isinstance(cfg["orochi_vram_reserve"], (int, float)) and cfg["orochi_vram_reserve"] > 0:
+        args.orochi_vram_reserve = float(cfg["orochi_vram_reserve"])
     if "effort" in cfg and cfg["effort"] in EFFORT_CHOICES and can_set("effort"):
         args.effort = cfg["effort"]
     if "temp" in cfg and isinstance(cfg["temp"], (int, float)) and can_set("temp"):
@@ -685,6 +691,9 @@ def _cmd_run(args) -> int:
             mcp_expand_env=not bool(getattr(args, "mcp_config_from_repo", False)),
         )
         initial_strata = getattr(args, "strata_profile", None)
+        initial_orochi_model = getattr(args, "orochi_model", None)
+        initial_orochi_cap = getattr(args, "orochi_vram_cap_mb", None)
+        initial_orochi_res = getattr(args, "orochi_vram_reserve", None)
         if (
             bool(getattr(args, "low_vram", False))
             and not args.no_autostart
@@ -703,6 +712,9 @@ def _cmd_run(args) -> int:
                 low_vram=bool(getattr(args, "low_vram", False)),
                 effort=args.effort,
                 strata_profile=initial_strata,
+                orochi_model=initial_orochi_model,
+                orochi_vram_cap_mb=initial_orochi_cap,
+                orochi_vram_reserve=initial_orochi_res,
                 quiet=bool(prompt_text),
             )
         }
@@ -738,6 +750,9 @@ def _cmd_run(args) -> int:
                 low_vram=bool(getattr(args, "low_vram", False)),
                 effort=args.effort,
                 strata_profile=initial_strata,
+                orochi_model=initial_orochi_model,
+                orochi_vram_cap_mb=initial_orochi_cap,
+                orochi_vram_reserve=initial_orochi_res,
                 quiet=bool(prompt_text),
             )
             managed_box["server"] = new_m

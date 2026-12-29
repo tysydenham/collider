@@ -4117,8 +4117,20 @@ def run_agent_session(
                     if not info.get("status"):
                         try:
                             st_re = None
+                            target_orochi = str(target_pcfg.get("orochi_model") or "").strip() or None
                             if session.client.base_url == primary_base_url and on_ensure_primary is not None:
                                 st_re = on_ensure_primary(session.client)
+                            elif target_orochi and not target_pcfg.get("no_autostart") and _is_loopback(session.client.host):
+                                m_o = ensure_local_server(
+                                    session.client,
+                                    autostart=True,
+                                    ctx=(str(target_pcfg["ctx"]) if target_pcfg.get("ctx") is not None else None),
+                                    orochi_model=target_orochi,
+                                    orochi_vram_cap_mb=(int(target_pcfg["orochi_vram_cap_mb"]) if target_pcfg.get("orochi_vram_cap_mb") is not None else None),
+                                    orochi_vram_reserve=(float(target_pcfg["orochi_vram_reserve"]) if target_pcfg.get("orochi_vram_reserve") is not None else None),
+                                    quiet=not interactive,
+                                )
+                                st_re = m_o.status
                             elif active_strata and not target_pcfg.get("no_autostart") and _is_loopback(session.client.host):
                                 st_re = start_strata_profile(active_strata, session.client, quiet=not interactive)
                             if st_re:
@@ -4468,6 +4480,7 @@ def run_agent_session(
                                     print(_c(DIM, f"  [GPU swap: starting Strata profile {alt_strata}...]", color), flush=True)
                                 start_strata_profile(alt_strata, alt_client, quiet=not interactive)
                             else:
+                                alt_orochi = str(pcfg.get("orochi_model") or "").strip() or None
                                 alt_temp_managed = ensure_local_server(
                                     alt_client,
                                     autostart=True,
@@ -4476,6 +4489,9 @@ def run_agent_session(
                                     no_spec=bool(pcfg.get("no_spec", False)),
                                     low_vram=bool(pcfg.get("low_vram", low_vram)),
                                     effort=alt_effort,
+                                    orochi_model=alt_orochi,
+                                    orochi_vram_cap_mb=(int(pcfg["orochi_vram_cap_mb"]) if pcfg.get("orochi_vram_cap_mb") is not None else None),
+                                    orochi_vram_reserve=(float(pcfg["orochi_vram_reserve"]) if pcfg.get("orochi_vram_reserve") is not None else None),
                                     quiet=not interactive,
                                 )
                         print(
@@ -4726,6 +4742,7 @@ def run_agent_session(
                                         print(_c(DIM, f"  [GPU swap: starting Strata profile {b_strata}...]", color), flush=True)
                                     start_strata_profile(b_strata, b_client, quiet=not interactive)
                                 else:
+                                    b_orochi = str(pcfg_b.get("orochi_model") or "").strip() or None
                                     b_temp_managed = ensure_local_server(
                                         b_client,
                                         autostart=True,
@@ -4734,6 +4751,9 @@ def run_agent_session(
                                         no_spec=bool(pcfg_b.get("no_spec", False)),
                                         low_vram=bool(pcfg_b.get("low_vram", low_vram)),
                                         effort=b_effort,
+                                        orochi_model=b_orochi,
+                                        orochi_vram_cap_mb=(int(pcfg_b["orochi_vram_cap_mb"]) if pcfg_b.get("orochi_vram_cap_mb") is not None else None),
+                                        orochi_vram_reserve=(float(pcfg_b["orochi_vram_reserve"]) if pcfg_b.get("orochi_vram_reserve") is not None else None),
                                         quiet=not interactive,
                                     )
                             b_md = MarkdownStreamer(sys.stdout.write, enabled=(not session.raw_output and color), theme=session.theme)
@@ -5237,6 +5257,20 @@ def run_agent_session(
                         if interactive:
                             print(_c(DIM, f"  [GPU swap: reloading {session.client.model} onto GPU...]", color), flush=True)
                         st_re = on_ensure_primary(session.client)
+                    elif (profs.get(cur_profile) or {}).get("orochi_model") and _is_loopback(session.client.host):
+                        p_or = profs.get(cur_profile) or {}
+                        if interactive:
+                            print(_c(DIM, f"  [GPU swap: reloading Orochi ({session.client.model}) onto GPU...]", color), flush=True)
+                        m_re = ensure_local_server(
+                            session.client,
+                            autostart=True,
+                            ctx=(str(p_or["ctx"]) if p_or.get("ctx") is not None else None),
+                            orochi_model=str(p_or["orochi_model"]),
+                            orochi_vram_cap_mb=(int(p_or["orochi_vram_cap_mb"]) if p_or.get("orochi_vram_cap_mb") is not None else None),
+                            orochi_vram_reserve=(float(p_or["orochi_vram_reserve"]) if p_or.get("orochi_vram_reserve") is not None else None),
+                            quiet=not interactive,
+                        )
+                        st_re = m_re.status
                     elif active_strata and _is_loopback(session.client.host):
                         if interactive:
                             print(_c(DIM, f"  [GPU swap: reloading Strata profile {active_strata} onto GPU...]", color), flush=True)

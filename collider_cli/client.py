@@ -611,6 +611,7 @@ class ManagedServer:
     log_path: Optional[str] = None
     strata_profile: Optional[str] = None
     strata_started: bool = False
+    pid_file: Optional[str] = None
     _atexit_registered: bool = field(default=False, init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -639,6 +640,7 @@ class ManagedServer:
             return bool(res.get("stopped"))
         proc = self.process
         if proc is None or proc.poll() is not None:
+            self._unlink_pid_file()
             return False
         posix = os.name == "posix"
         try:
@@ -656,9 +658,11 @@ class ManagedServer:
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:
             if proc.poll() is not None:
+                self._unlink_pid_file()
                 return True
             try:
                 proc.wait(timeout=min(0.25, max(0.05, deadline - time.monotonic())))
+                self._unlink_pid_file()
                 return True
             except subprocess.TimeoutExpired:
                 continue
@@ -678,7 +682,17 @@ class ManagedServer:
             proc.wait(timeout=3.0)
         except BaseException:
             pass
+        self._unlink_pid_file()
         return True
+
+    def _unlink_pid_file(self) -> None:
+        if self.pid_file:
+            try:
+                if os.path.exists(self.pid_file):
+                    os.unlink(self.pid_file)
+            except OSError:
+                pass
+            self.pid_file = None
 
 
 def _is_loopback(host: str) -> bool:
@@ -758,6 +772,73 @@ def find_local_fermion_pid(port: int) -> Optional[int]:
     if _pid_looks_like_fermion_serve(pid):
         return pid
     return None
+
+
+def _orochi_pid_file(port: int) -> str:
+    return os.path.join(_fermion_studio_dir(), f"orochi_{int(port)}.pid")
+
+
+def _pid_looks_like_orochi(pid: int) -> bool:
+    if not _pid_alive(pid):
+        return False
+    if sys.platform.startswith("linux"):
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                raw = f.read().replace(b"\x00", b" ").decode("utf-8", errors="replace").lower()
+            return "orochi" in raw
+        except OSError:
+            return False
+    if os.name == "posix":
+        try:
+            proc = subprocess.run(
+                ["ps", "-p", str(pid), "-o", "args="],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+            )
+            return "orochi" in (proc.stdout or "").lower()
+        except Exception:
+            return False
+    return True
+
+
+def find_local_orochi_pid(port: int) -> Optional[int]:
+    """Return the live PID of a Collider-managed local `orochi` server on `port`, if verified."""
+    pid_path = _orochi_pid_file(port)
+    try:
+        with open(pid_path, "r", encoding="utf-8") as f:
+            pid = int(f.read().strip())
+    except (OSError, ValueError):
+        return None
+    if _pid_looks_like_orochi(pid):
+        return pid
+    return None
+
+
+def find_orochi_command() -> Optional[List[str]]:
+    """Locate the `orochi` CLI binary on PATH or in `~/.local/bin`."""
+    exe = shutil.which("orochi")
+    if exe:
+        return [exe]
+    cand = os.path.join(os.path.expanduser("~"), ".local", "bin", "orochi")
+    if os.path.isfile(cand) and os.access(cand, os.X_OK):
+        return [cand]
+    return None
+
+
+def _parse_ctx_tokens(ctx: Optional[str], default: int = 16384) -> int:
+    if ctx is None:
+        return default
+    raw = str(ctx).strip().lower()
+    if not raw:
+        return default
+    try:
+        if raw.endswith("k"):
+            return max(2048, int(float(raw[:-1]) * 1024))
+        return max(2048, int(raw))
+    except ValueError:
+        return default
 
 
 def find_strata_command() -> Optional[List[str]]:
@@ -941,6 +1022,58 @@ def stop_local_server(
         if s_res.get("stopped"):
             return s_res
 
+    orochi_pid = find_local_orochi_pid(client.port)
+    if orochi_pid is not None:
+        opid_path = _orochi_pid_file(client.port)
+        sent_o = False
+        if os.name == "posix":
+            try:
+                pgid = os.getpgid(orochi_pid)
+                os.killpg(pgid, signal.SIGTERM) if pgid == orochi_pid else os.kill(orochi_pid, signal.SIGTERM)
+                sent_o = True
+            except ProcessLookupError:
+                sent_o = True
+            except OSError:
+                try:
+                    os.kill(orochi_pid, signal.SIGTERM)
+                    sent_o = True
+                except OSError:
+                    pass
+        else:
+            try:
+                os.kill(orochi_pid, signal.SIGTERM)
+                sent_o = True
+            except OSError:
+                pass
+        if sent_o:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and _pid_alive(orochi_pid):
+                time.sleep(0.1)
+            if _pid_alive(orochi_pid) and os.name == "posix":
+                try:
+                    pgid = os.getpgid(orochi_pid)
+                    os.killpg(pgid, signal.SIGKILL) if pgid == orochi_pid else os.kill(orochi_pid, signal.SIGKILL)
+                except OSError:
+                    try:
+                        os.kill(orochi_pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                end_k = time.monotonic() + 2.0
+                while time.monotonic() < end_k and _pid_alive(orochi_pid):
+                    time.sleep(0.1)
+            if not _pid_alive(orochi_pid):
+                try:
+                    if os.path.exists(opid_path):
+                        os.unlink(opid_path)
+                except OSError:
+                    pass
+                return {
+                    "stopped": True,
+                    "kind": "orochi",
+                    "pid": orochi_pid,
+                    "message": f"Stopped local Orochi server (pid {orochi_pid}) on port {client.port}; GPU memory freed.",
+                }
+
     if stop_fermion:
         pid = find_local_fermion_pid(client.port)
         if pid is not None:
@@ -1120,7 +1253,7 @@ def unload_other_local_profiles(
         try:
             if not _is_loopback(c.host):
                 continue
-            if not _is_port_open(c.host, c.port) and find_local_fermion_pid(c.port) is None:
+            if not _is_port_open(c.host, c.port) and find_local_fermion_pid(c.port) is None and find_local_orochi_pid(c.port) is None:
                 continue
             res = stop_local_server(c, strata_profile=sp)
             if res.get("stopped"):
@@ -1219,10 +1352,13 @@ def ensure_local_server(
     low_vram: bool = False,
     effort: str = "medium",
     strata_profile: Optional[str] = None,
+    orochi_model: Optional[str] = None,
+    orochi_vram_cap_mb: Optional[int] = None,
+    orochi_vram_reserve: Optional[float] = None,
     quiet: bool = False,
     startup_timeout: float = 1800.0,
 ) -> ManagedServer:
-    """Connect to a running OpenAI server or auto-spawn `fermion serve` / Strata runtime.
+    """Connect to a running OpenAI server or auto-spawn `fermion serve`, `orochi run`, or Strata runtime.
 
     The first start downloads the model weights, so the wait is long; it ends early if the
     server process exits, and Ctrl-C stops the half-started server.
@@ -1230,6 +1366,100 @@ def ensure_local_server(
     st = client.status(timeout=1.5)
     if st is not None:
         return ManagedServer(process=None, status=st, strata_profile=strata_profile, strata_started=False)
+
+    if orochi_model:
+        model_path = os.path.expanduser(str(orochi_model).strip())
+        if not autostart or not _is_loopback(client.host):
+            raise RuntimeError(
+                f"No Orochi server responding at {client.base_url}.\n"
+                f"Start it with:\n  orochi run {model_path} --port {client.port}"
+            )
+        if _is_port_open(client.host, client.port):
+            raise RuntimeError(
+                f"Port {client.port} on {client.host} is in use by a program that is not an OpenAI-compatible server."
+            )
+        orochi_cmd = find_orochi_command()
+        if not orochi_cmd:
+            raise RuntimeError(
+                f"No server is running at {client.base_url} and the `orochi` binary was not found on PATH or ~/.local/bin."
+            )
+        if not os.path.exists(model_path):
+            raise RuntimeError(f"Orochi model file not found: {model_path}")
+        ctx_tokens = _parse_ctx_tokens(ctx, default=16384)
+        cmd_o = [*orochi_cmd, "run", model_path, "--port", str(client.port), "--ctx", str(ctx_tokens)]
+        if orochi_vram_reserve is not None:
+            cmd_o.extend(["--vram-reserve", str(float(orochi_vram_reserve))])
+        log_path_o = os.path.join(os.path.dirname(_server_log_path()), f"collider-orochi-{int(client.port)}.log")
+        _rotate_server_log(log_path_o)
+        if not quiet:
+            print(
+                f"[collider] Starting Orochi ({os.path.basename(model_path)} · ctx={ctx_tokens}) on http://{client.host}:{client.port}/v1 ...",
+                file=sys.stderr,
+                flush=True,
+            )
+        child_env_o = dict(os.environ)
+        if orochi_vram_cap_mb is not None:
+            child_env_o["OROCHI_VRAM_CAP_MB"] = str(int(orochi_vram_cap_mb))
+        log_f_o = open(log_path_o, "ab")
+        popen_kw_o: Dict[str, Any] = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": log_f_o,
+            "stderr": subprocess.STDOUT,
+            "env": child_env_o,
+            "start_new_session": (os.name == "posix"),
+            "creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if sys.platform == "win32" else 0,
+        }
+        pdeath_o = _make_linux_pdeathsig_preexec(os.getpid())
+        if pdeath_o is not None:
+            popen_kw_o["preexec_fn"] = pdeath_o
+        try:
+            proc_o = subprocess.Popen(cmd_o, **popen_kw_o)
+        except OSError as exc:
+            log_f_o.close()
+            raise RuntimeError(f"Could not start `orochi run`: {exc}") from None
+        finally:
+            try:
+                log_f_o.close()
+            except Exception:
+                pass
+        pid_file_o = _orochi_pid_file(client.port)
+        try:
+            os.makedirs(os.path.dirname(pid_file_o), exist_ok=True)
+            with open(pid_file_o, "w", encoding="utf-8") as pf:
+                pf.write(str(proc_o.pid))
+        except OSError:
+            pid_file_o = None
+        managed_o = ManagedServer(process=proc_o, status={}, log_path=log_path_o, pid_file=pid_file_o)
+        t0_o = time.time()
+        next_note_o = t0_o + 25.0
+        try:
+            while time.time() - t0_o < startup_timeout:
+                if proc_o.poll() is not None:
+                    reason_o = _log_reason(log_path_o)
+                    raise RuntimeError(
+                        f"`orochi run` exited (code {proc_o.returncode})"
+                        + (f":\n{reason_o}" if reason_o else ".")
+                        + f"\nFull log: {log_path_o}"
+                    )
+                st_o = client.status(timeout=1.5)
+                if st_o is not None:
+                    managed_o.status = st_o
+                    return managed_o
+                if not quiet and time.time() >= next_note_o:
+                    print(
+                        f"[collider] Orochi loading slabs ({int(time.time() - t0_o)}s)... Log: {log_path_o}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    next_note_o = time.time() + 30.0
+                time.sleep(0.5)
+        except BaseException:
+            managed_o.stop()
+            raise
+        managed_o.stop()
+        raise RuntimeError(
+            f"Timed out after {startup_timeout:.0f}s waiting for Orochi at {client.base_url}. Log: {log_path_o}"
+        )
 
     if strata_profile:
         if not autostart or not _is_loopback(client.host):
