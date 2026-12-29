@@ -4118,8 +4118,20 @@ def run_agent_session(
                         try:
                             st_re = None
                             target_orochi = str(target_pcfg.get("orochi_model") or "").strip() or None
+                            target_ninfer = str(target_pcfg.get("ninfer_model") or "").strip() or None
+                            target_ninfer_args = list(target_pcfg["ninfer_args"]) if isinstance(target_pcfg.get("ninfer_args"), list) else None
                             if session.client.base_url == primary_base_url and on_ensure_primary is not None:
                                 st_re = on_ensure_primary(session.client)
+                            elif target_ninfer and not target_pcfg.get("no_autostart") and _is_loopback(session.client.host):
+                                m_n = ensure_local_server(
+                                    session.client,
+                                    autostart=True,
+                                    ctx=(str(target_pcfg["ctx"]) if target_pcfg.get("ctx") is not None else None),
+                                    ninfer_model=target_ninfer,
+                                    ninfer_args=target_ninfer_args,
+                                    quiet=not interactive,
+                                )
+                                st_re = m_n.status
                             elif target_orochi and not target_pcfg.get("no_autostart") and _is_loopback(session.client.host):
                                 m_o = ensure_local_server(
                                     session.client,
@@ -4481,6 +4493,8 @@ def run_agent_session(
                                 start_strata_profile(alt_strata, alt_client, quiet=not interactive)
                             else:
                                 alt_orochi = str(pcfg.get("orochi_model") or "").strip() or None
+                                alt_ninfer = str(pcfg.get("ninfer_model") or "").strip() or None
+                                alt_ninfer_args = list(pcfg["ninfer_args"]) if isinstance(pcfg.get("ninfer_args"), list) else None
                                 alt_temp_managed = ensure_local_server(
                                     alt_client,
                                     autostart=True,
@@ -4492,6 +4506,8 @@ def run_agent_session(
                                     orochi_model=alt_orochi,
                                     orochi_vram_cap_mb=(int(pcfg["orochi_vram_cap_mb"]) if pcfg.get("orochi_vram_cap_mb") is not None else None),
                                     orochi_vram_reserve=(float(pcfg["orochi_vram_reserve"]) if pcfg.get("orochi_vram_reserve") is not None else None),
+                                    ninfer_model=alt_ninfer,
+                                    ninfer_args=alt_ninfer_args,
                                     quiet=not interactive,
                                 )
                         print(
@@ -4743,6 +4759,8 @@ def run_agent_session(
                                     start_strata_profile(b_strata, b_client, quiet=not interactive)
                                 else:
                                     b_orochi = str(pcfg_b.get("orochi_model") or "").strip() or None
+                                    b_ninfer = str(pcfg_b.get("ninfer_model") or "").strip() or None
+                                    b_ninfer_args = list(pcfg_b["ninfer_args"]) if isinstance(pcfg_b.get("ninfer_args"), list) else None
                                     b_temp_managed = ensure_local_server(
                                         b_client,
                                         autostart=True,
@@ -4754,6 +4772,8 @@ def run_agent_session(
                                         orochi_model=b_orochi,
                                         orochi_vram_cap_mb=(int(pcfg_b["orochi_vram_cap_mb"]) if pcfg_b.get("orochi_vram_cap_mb") is not None else None),
                                         orochi_vram_reserve=(float(pcfg_b["orochi_vram_reserve"]) if pcfg_b.get("orochi_vram_reserve") is not None else None),
+                                        ninfer_model=b_ninfer,
+                                        ninfer_args=b_ninfer_args,
                                         quiet=not interactive,
                                     )
                             b_md = MarkdownStreamer(sys.stdout.write, enabled=(not session.raw_output and color), theme=session.theme)
@@ -5257,6 +5277,19 @@ def run_agent_session(
                         if interactive:
                             print(_c(DIM, f"  [GPU swap: reloading {session.client.model} onto GPU...]", color), flush=True)
                         st_re = on_ensure_primary(session.client)
+                    elif (profs.get(cur_profile) or {}).get("ninfer_model") and _is_loopback(session.client.host):
+                        p_nf = profs.get(cur_profile) or {}
+                        if interactive:
+                            print(_c(DIM, f"  [GPU swap: reloading ninfer-serve ({session.client.model}) onto GPU...]", color), flush=True)
+                        m_re = ensure_local_server(
+                            session.client,
+                            autostart=True,
+                            ctx=(str(p_nf["ctx"]) if p_nf.get("ctx") is not None else None),
+                            ninfer_model=str(p_nf["ninfer_model"]),
+                            ninfer_args=(list(p_nf["ninfer_args"]) if isinstance(p_nf.get("ninfer_args"), list) else None),
+                            quiet=not interactive,
+                        )
+                        st_re = m_re.status
                     elif (profs.get(cur_profile) or {}).get("orochi_model") and _is_loopback(session.client.host):
                         p_or = profs.get(cur_profile) or {}
                         if interactive:

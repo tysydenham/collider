@@ -565,6 +565,10 @@ def _apply_config(
         args.orochi_vram_cap_mb = int(cfg["orochi_vram_cap_mb"])
     if "orochi_vram_reserve" in cfg and isinstance(cfg["orochi_vram_reserve"], (int, float)) and cfg["orochi_vram_reserve"] > 0:
         args.orochi_vram_reserve = float(cfg["orochi_vram_reserve"])
+    if "ninfer_model" in cfg and isinstance(cfg["ninfer_model"], str) and cfg["ninfer_model"].strip():
+        args.ninfer_model = cfg["ninfer_model"].strip()
+    if "ninfer_args" in cfg and isinstance(cfg["ninfer_args"], list):
+        args.ninfer_args = [str(x) for x in cfg["ninfer_args"] if str(x).strip()]
     if "effort" in cfg and cfg["effort"] in EFFORT_CHOICES and can_set("effort"):
         args.effort = cfg["effort"]
     if "temp" in cfg and isinstance(cfg["temp"], (int, float)) and can_set("temp"):
@@ -694,6 +698,8 @@ def _cmd_run(args) -> int:
         initial_orochi_model = getattr(args, "orochi_model", None)
         initial_orochi_cap = getattr(args, "orochi_vram_cap_mb", None)
         initial_orochi_res = getattr(args, "orochi_vram_reserve", None)
+        initial_ninfer_model = getattr(args, "ninfer_model", None)
+        initial_ninfer_args = getattr(args, "ninfer_args", None)
         if (
             bool(getattr(args, "low_vram", False))
             and not args.no_autostart
@@ -715,6 +721,8 @@ def _cmd_run(args) -> int:
                 orochi_model=initial_orochi_model,
                 orochi_vram_cap_mb=initial_orochi_cap,
                 orochi_vram_reserve=initial_orochi_res,
+                ninfer_model=initial_ninfer_model,
+                ninfer_args=initial_ninfer_args,
                 quiet=bool(prompt_text),
             )
         }
@@ -753,6 +761,8 @@ def _cmd_run(args) -> int:
                 orochi_model=initial_orochi_model,
                 orochi_vram_cap_mb=initial_orochi_cap,
                 orochi_vram_reserve=initial_orochi_res,
+                ninfer_model=initial_ninfer_model,
+                ninfer_args=initial_ninfer_args,
                 quiet=bool(prompt_text),
             )
             managed_box["server"] = new_m

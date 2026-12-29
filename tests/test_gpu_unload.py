@@ -636,6 +636,84 @@ class TestGpuUnloadAndShutdown(unittest.TestCase):
                     proc.kill()
                     proc.wait(timeout=3.0)
 
+    def test_ninfer_autostart_and_pid_stop(self):
+        from collider_cli.client import find_local_ninfer_pid
+
+        with tempfile.TemporaryDirectory() as td:
+            model_file = Path(td) / "Ternary-Bonsai-2.5.ninfer"
+            model_file.write_bytes(b"NINF")
+            port = _free_port()
+            captured: dict = {}
+
+            class _FakeProc:
+                pid = 34567
+
+                def poll(self):
+                    return None
+
+            def fake_popen(cmd, **kw):
+                captured["cmd"] = list(cmd)
+                return _FakeProc()
+
+            client = ColliderClient(base_url=f"http://127.0.0.1:{port}/v1", model="bonsai2.5-27b")
+            with mock.patch.dict(os.environ, {"FERMION_HOME": td}), \
+                 mock.patch.object(ColliderClient, "status", side_effect=[None, {"status": "ok", "model": "bonsai2.5-27b"}]), \
+                 mock.patch("collider_cli.client._is_port_open", return_value=False), \
+                 mock.patch("collider_cli.client.find_ninfer_command", return_value=["/opt/ninfer/ninfer-serve"]), \
+                 mock.patch("collider_cli.client.subprocess.Popen", side_effect=fake_popen):
+                managed = ensure_local_server(
+                    client,
+                    autostart=True,
+                    ctx="32k",
+                    ninfer_model=str(model_file),
+                    ninfer_args=["--kv-dtype", "rk4v4", "--spec", "mtp", "--vision"],
+                    quiet=True,
+                    startup_timeout=5.0,
+                )
+                pid_file = Path(td) / "studio" / f"ninfer_{port}.pid"
+                self.assertTrue(pid_file.exists())
+                self.assertEqual(pid_file.read_text().strip(), "34567")
+                managed.process = None
+                managed._unlink_pid_file()
+                self.assertFalse(pid_file.exists())
+
+            self.assertEqual(
+                captured["cmd"],
+                [
+                    "/opt/ninfer/ninfer-serve",
+                    str(model_file),
+                    "--model-id", "bonsai2.5-27b",
+                    "--host", "127.0.0.1",
+                    "--port", str(port),
+                    "--max-context", "32768",
+                    "--kv-capacity", "32768",
+                    "--kv-dtype", "rk4v4",
+                    "--spec", "mtp",
+                    "--vision",
+                ],
+            )
+
+            fake_bin = Path(td) / "ninfer-serve"
+            fake_bin.write_text(f"#!{sys.executable}\nimport time; time.sleep(60)\n", encoding="utf-8")
+            fake_bin.chmod(0o755)
+            proc = subprocess.Popen([str(fake_bin), str(model_file), "--port", str(port)], start_new_session=(os.name == "posix"))
+            try:
+                studio = Path(td) / "studio"
+                studio.mkdir(parents=True, exist_ok=True)
+                pid_file = studio / f"ninfer_{port}.pid"
+                pid_file.write_text(f"{proc.pid}\n", encoding="utf-8")
+                with mock.patch.dict(os.environ, {"FERMION_HOME": td}):
+                    self.assertEqual(find_local_ninfer_pid(port), proc.pid)
+                    res = stop_local_server(client, stop_fermion=False, unload_ollama=False)
+                self.assertTrue(res["stopped"])
+                self.assertEqual(res["kind"], "ninfer")
+                proc.wait(timeout=3.0)
+                self.assertFalse(pid_file.exists())
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=3.0)
+
 
 if __name__ == "__main__":
     unittest.main()

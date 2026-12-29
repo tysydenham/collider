@@ -827,6 +827,73 @@ def find_orochi_command() -> Optional[List[str]]:
     return None
 
 
+def _ninfer_pid_file(port: int) -> str:
+    return os.path.join(_fermion_studio_dir(), f"ninfer_{int(port)}.pid")
+
+
+def _pid_looks_like_ninfer(pid: int) -> bool:
+    if not _pid_alive(pid):
+        return False
+    if sys.platform.startswith("linux"):
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                raw = f.read().replace(b"\x00", b" ").decode("utf-8", errors="replace").lower()
+            return "ninfer-serve" in raw or "ninfer" in raw
+        except OSError:
+            return False
+    if os.name == "posix":
+        try:
+            proc = subprocess.run(
+                ["ps", "-p", str(pid), "-o", "args="],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+            )
+            low = (proc.stdout or "").lower()
+            return "ninfer-serve" in low or "ninfer" in low
+        except Exception:
+            return False
+    return True
+
+
+def find_local_ninfer_pid(port: int) -> Optional[int]:
+    """Return the live PID of a Collider-managed local `ninfer-serve` on `port`, if verified."""
+    pid_path = _ninfer_pid_file(port)
+    try:
+        with open(pid_path, "r", encoding="utf-8") as f:
+            pid = int(f.read().strip())
+    except (OSError, ValueError):
+        return None
+    if _pid_looks_like_ninfer(pid):
+        return pid
+    return None
+
+
+def find_ninfer_command() -> Optional[List[str]]:
+    """Locate `ninfer-serve` on PATH, in `~/.local/bin`, or under `~/.local/opt/ninfer-all`."""
+    exe = shutil.which("ninfer-serve")
+    if exe:
+        return [exe]
+    home = os.path.expanduser("~")
+    cand = os.path.join(home, ".local", "bin", "ninfer-serve")
+    if os.path.isfile(cand) and os.access(cand, os.X_OK):
+        return [cand]
+    opt_root = os.path.join(home, ".local", "opt", "ninfer-all")
+    if os.path.isdir(opt_root):
+        direct = os.path.join(opt_root, "ninfer-serve")
+        if os.path.isfile(direct) and os.access(direct, os.X_OK):
+            return [direct]
+        try:
+            for entry in sorted(os.listdir(opt_root), reverse=True):
+                sub = os.path.join(opt_root, entry, "ninfer-serve")
+                if os.path.isfile(sub) and os.access(sub, os.X_OK):
+                    return [sub]
+        except OSError:
+            pass
+    return None
+
+
 def _parse_ctx_tokens(ctx: Optional[str], default: int = 16384) -> int:
     if ctx is None:
         return default
@@ -1074,6 +1141,58 @@ def stop_local_server(
                     "message": f"Stopped local Orochi server (pid {orochi_pid}) on port {client.port}; GPU memory freed.",
                 }
 
+    ninfer_pid = find_local_ninfer_pid(client.port)
+    if ninfer_pid is not None:
+        npid_path = _ninfer_pid_file(client.port)
+        sent_n = False
+        if os.name == "posix":
+            try:
+                pgid = os.getpgid(ninfer_pid)
+                os.killpg(pgid, signal.SIGTERM) if pgid == ninfer_pid else os.kill(ninfer_pid, signal.SIGTERM)
+                sent_n = True
+            except ProcessLookupError:
+                sent_n = True
+            except OSError:
+                try:
+                    os.kill(ninfer_pid, signal.SIGTERM)
+                    sent_n = True
+                except OSError:
+                    pass
+        else:
+            try:
+                os.kill(ninfer_pid, signal.SIGTERM)
+                sent_n = True
+            except OSError:
+                pass
+        if sent_n:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and _pid_alive(ninfer_pid):
+                time.sleep(0.1)
+            if _pid_alive(ninfer_pid) and os.name == "posix":
+                try:
+                    pgid = os.getpgid(ninfer_pid)
+                    os.killpg(pgid, signal.SIGKILL) if pgid == ninfer_pid else os.kill(ninfer_pid, signal.SIGKILL)
+                except OSError:
+                    try:
+                        os.kill(ninfer_pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                end_k = time.monotonic() + 2.0
+                while time.monotonic() < end_k and _pid_alive(ninfer_pid):
+                    time.sleep(0.1)
+            if not _pid_alive(ninfer_pid):
+                try:
+                    if os.path.exists(npid_path):
+                        os.unlink(npid_path)
+                except OSError:
+                    pass
+                return {
+                    "stopped": True,
+                    "kind": "ninfer",
+                    "pid": ninfer_pid,
+                    "message": f"Stopped local ninfer-serve (pid {ninfer_pid}) on port {client.port}; GPU memory freed.",
+                }
+
     if stop_fermion:
         pid = find_local_fermion_pid(client.port)
         if pid is not None:
@@ -1253,7 +1372,12 @@ def unload_other_local_profiles(
         try:
             if not _is_loopback(c.host):
                 continue
-            if not _is_port_open(c.host, c.port) and find_local_fermion_pid(c.port) is None and find_local_orochi_pid(c.port) is None:
+            if (
+                not _is_port_open(c.host, c.port)
+                and find_local_fermion_pid(c.port) is None
+                and find_local_orochi_pid(c.port) is None
+                and find_local_ninfer_pid(c.port) is None
+            ):
                 continue
             res = stop_local_server(c, strata_profile=sp)
             if res.get("stopped"):
@@ -1355,10 +1479,12 @@ def ensure_local_server(
     orochi_model: Optional[str] = None,
     orochi_vram_cap_mb: Optional[int] = None,
     orochi_vram_reserve: Optional[float] = None,
+    ninfer_model: Optional[str] = None,
+    ninfer_args: Optional[List[str]] = None,
     quiet: bool = False,
     startup_timeout: float = 1800.0,
 ) -> ManagedServer:
-    """Connect to a running OpenAI server or auto-spawn `fermion serve`, `orochi run`, or Strata runtime.
+    """Connect to a running OpenAI server or auto-spawn `fermion serve`, `ninfer-serve`, `orochi run`, or Strata runtime.
 
     The first start downloads the model weights, so the wait is long; it ends early if the
     server process exits, and Ctrl-C stops the half-started server.
@@ -1366,6 +1492,114 @@ def ensure_local_server(
     st = client.status(timeout=1.5)
     if st is not None:
         return ManagedServer(process=None, status=st, strata_profile=strata_profile, strata_started=False)
+
+    if ninfer_model:
+        raw_model = str(ninfer_model).strip()
+        model_path = os.path.expanduser(raw_model)
+        if not autostart or not _is_loopback(client.host):
+            raise RuntimeError(
+                f"No ninfer-serve responding at {client.base_url}.\n"
+                f"Start it with:\n  ninfer-serve {model_path} --host {client.host} --port {client.port}"
+            )
+        if _is_port_open(client.host, client.port):
+            raise RuntimeError(
+                f"Port {client.port} on {client.host} is in use by a program that is not an OpenAI-compatible server."
+            )
+        ninfer_cmd = find_ninfer_command()
+        if not ninfer_cmd:
+            raise RuntimeError(
+                f"No server is running at {client.base_url} and `ninfer-serve` was not found on PATH, ~/.local/bin, or ~/.local/opt/ninfer-all."
+            )
+        looks_like_local = raw_model.startswith(("~", "/", "./", "../")) or raw_model.endswith(".ninfer")
+        if looks_like_local and not os.path.exists(model_path):
+            raise RuntimeError(f"ninfer model file not found: {model_path}")
+        ctx_tokens = _parse_ctx_tokens(ctx, default=32768)
+        extra_args = [str(a) for a in (ninfer_args or []) if str(a).strip()]
+        cmd_n = [
+            *ninfer_cmd,
+            model_path,
+            "--model-id",
+            str(client.model or os.path.basename(model_path)),
+            "--host",
+            str(client.host),
+            "--port",
+            str(client.port),
+        ]
+        if "--max-context" not in extra_args:
+            cmd_n.extend(["--max-context", str(ctx_tokens)])
+        if "--kv-capacity" not in extra_args:
+            cmd_n.extend(["--kv-capacity", str(ctx_tokens)])
+        cmd_n.extend(extra_args)
+        log_path_n = os.path.join(os.path.dirname(_server_log_path()), f"collider-ninfer-{int(client.port)}.log")
+        _rotate_server_log(log_path_n)
+        if not quiet:
+            print(
+                f"[collider] Starting ninfer-serve ({os.path.basename(model_path)} · ctx={ctx_tokens}) on http://{client.host}:{client.port}/v1 ...",
+                file=sys.stderr,
+                flush=True,
+            )
+        log_f_n = open(log_path_n, "ab")
+        ninfer_cwd = os.path.dirname(os.path.realpath(ninfer_cmd[0])) if os.path.exists(ninfer_cmd[0]) else None
+        popen_kw_n: Dict[str, Any] = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": log_f_n,
+            "stderr": subprocess.STDOUT,
+            "start_new_session": (os.name == "posix"),
+            "creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if sys.platform == "win32" else 0,
+        }
+        if ninfer_cwd and os.path.isdir(ninfer_cwd):
+            popen_kw_n["cwd"] = ninfer_cwd
+        pdeath_n = _make_linux_pdeathsig_preexec(os.getpid())
+        if pdeath_n is not None:
+            popen_kw_n["preexec_fn"] = pdeath_n
+        try:
+            proc_n = subprocess.Popen(cmd_n, **popen_kw_n)
+        except OSError as exc:
+            log_f_n.close()
+            raise RuntimeError(f"Could not start `ninfer-serve`: {exc}") from None
+        finally:
+            try:
+                log_f_n.close()
+            except Exception:
+                pass
+        pid_file_n = _ninfer_pid_file(client.port)
+        try:
+            os.makedirs(os.path.dirname(pid_file_n), exist_ok=True)
+            with open(pid_file_n, "w", encoding="utf-8") as pf:
+                pf.write(str(proc_n.pid))
+        except OSError:
+            pid_file_n = None
+        managed_n = ManagedServer(process=proc_n, status={}, log_path=log_path_n, pid_file=pid_file_n)
+        t0_n = time.time()
+        next_note_n = t0_n + 20.0
+        try:
+            while time.time() - t0_n < startup_timeout:
+                if proc_n.poll() is not None:
+                    reason_n = _log_reason(log_path_n)
+                    raise RuntimeError(
+                        f"`ninfer-serve` exited (code {proc_n.returncode})"
+                        + (f":\n{reason_n}" if reason_n else ".")
+                        + f"\nFull log: {log_path_n}"
+                    )
+                st_n = client.status(timeout=1.5)
+                if st_n is not None:
+                    managed_n.status = st_n
+                    return managed_n
+                if not quiet and time.time() >= next_note_n:
+                    print(
+                        f"[collider] ninfer-serve loading weights ({int(time.time() - t0_n)}s)... Log: {log_path_n}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    next_note_n = time.time() + 30.0
+                time.sleep(0.25)
+        except BaseException:
+            managed_n.stop()
+            raise
+        managed_n.stop()
+        raise RuntimeError(
+            f"Timed out after {startup_timeout:.0f}s waiting for ninfer-serve at {client.base_url}. Log: {log_path_n}"
+        )
 
     if orochi_model:
         model_path = os.path.expanduser(str(orochi_model).strip())
