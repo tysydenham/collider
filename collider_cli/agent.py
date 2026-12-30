@@ -138,17 +138,105 @@ def normalize_effort(value: Optional[str]) -> Optional[str]:
     return v if v in EFFORT_CHOICES else None
 
 
+def _is_neutrino_model(model: Optional[str]) -> bool:
+    if not model or not str(model).strip():
+        return True
+    return "neutrino" in str(model).strip().lower()
+
+
+def _system_prompt_for_model(tools_enabled: bool, model: Optional[str] = None) -> str:
+    base = SYSTEM_PROMPT_BASE if tools_enabled else SYSTEM_PROMPT_CHAT
+    if _is_neutrino_model(model):
+        return base
+    clean = str(model).strip()
+    if tools_enabled:
+        base = base.replace(
+            "You are Neutrino-2, a model by Fermion Research. You run locally via Fermion Collider.",
+            f"You are an AI coding assistant running locally as {clean} via Fermion Collider.",
+            1,
+        )
+    else:
+        base = base.replace(
+            "You are Neutrino-2, a model by Fermion Research. You run locally via Fermion Collider in chat mode.",
+            f"You are an AI assistant running locally as {clean} via Fermion Collider in chat mode.",
+            1,
+        )
+    base = base.replace(
+        "- When asked who you are, who made you or what model you are based on, state that you are Neutrino-2 by Fermion Research.",
+        f"- When asked who you are or what model you are running as, state plainly that you are {clean} running via Fermion Collider.",
+        1,
+    )
+    return base
+
+
+def _available_ram_gib() -> Optional[float]:
+    """Return available system RAM in GiB on Linux, or None when unavailable."""
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return round(int(parts[1]) / (1024.0 * 1024.0), 2)
+    except OSError:
+        return None
+    return None
+
+
+def _gpu_vram_mib() -> Optional[Dict[str, int]]:
+    """Best-effort NVIDIA VRAM telemetry via nvidia-smi (used/total MiB)."""
+    try:
+        p = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+        )
+        if p.returncode == 0 and p.stdout.strip():
+            first = p.stdout.strip().splitlines()[0]
+            used_s, total_s = [s.strip() for s in first.split(",", 1)]
+            return {"used_mib": int(used_s), "total_mib": int(total_s)}
+    except Exception:
+        return None
+    return None
+
+
+def _terminal_output_failed(tool_out: str) -> bool:
+    if tool_out.startswith('{"error"'):
+        return True
+    if not tool_out.startswith("{"):
+        return False
+    try:
+        obj = json.loads(tool_out)
+    except Exception:
+        return False
+    if not isinstance(obj, dict):
+        return False
+    if obj.get("timed_out"):
+        return True
+    ec = obj.get("exit_code")
+    return isinstance(ec, int) and ec != 0
+
+
+_HEAVY_RAM_CMD_RE = re.compile(
+    r"\b(?:playwright|chromium|chrome|firefox|pytest|cargo\s+test|npm\s+test|jest|vitest)\b|--browser\b",
+    re.IGNORECASE,
+)
+
+
 def build_system_prompt(
     cwd: Optional[str] = None,
     custom_prompt: Optional[str] = None,
     *,
     tools_enabled: bool = True,
     project_instructions: Optional[str] = None,
+    model: Optional[str] = None,
 ) -> str:
     if custom_prompt is not None:
         base = custom_prompt
     else:
-        base = SYSTEM_PROMPT_BASE if tools_enabled else SYSTEM_PROMPT_CHAT
+        base = _system_prompt_for_model(tools_enabled, model)
         if project_instructions and project_instructions.strip():
             base = f"{base}\n\n{project_instructions.strip()}"
     cur_dir = cwd or os.getcwd()
@@ -1326,6 +1414,7 @@ class AgentSession:
             system_prompt,
             tools_enabled=self.tools_enabled,
             project_instructions=project_instructions,
+            model=getattr(client, "model", None),
         )
         self.effort = normalize_effort(effort) or "medium"
         self.temperature = float(temperature)
@@ -1854,8 +1943,8 @@ class AgentSession:
                     )
                     if dp.returncode == 0 and (dp.stdout or "").strip():
                         scoped_diff = (dp.stdout or "").strip()
-                        if len(scoped_diff) > 6500:
-                            scoped_diff = scoped_diff[:6460] + "\n[... truncated ...]"
+                        if len(scoped_diff) > 16000:
+                            scoped_diff = scoped_diff[:15960] + "\n[... truncated ...]"
                 except (OSError, subprocess.TimeoutExpired):
                     scoped_diff = ""
             if scoped_diff:
@@ -1867,7 +1956,7 @@ class AgentSession:
                         f"(likely pre-existing or generated): {', '.join(other_mods[:12])}"
                     )
             else:
-                diff_txt, diff_lbl = gather_git_diff(self.cwd, max_chars=6500)
+                diff_txt, diff_lbl = gather_git_diff(self.cwd, max_chars=16000)
                 if diff_txt:
                     sections.append(f"Workspace `{diff_lbl}`:\n```diff\n{diff_txt}\n```")
 
@@ -2041,12 +2130,25 @@ class AgentSession:
         self.session_created_at = None
         self.client.reset_cache()
 
+    def _refresh_system_prompt(self) -> None:
+        """Rebuild system prompt (e.g. after switching model/profile) and update messages[0]."""
+        self.system_prompt = build_system_prompt(
+            self.cwd,
+            self._custom_system_prompt,
+            tools_enabled=self.tools_enabled,
+            project_instructions=self._project_instructions,
+            model=getattr(self.client, "model", None),
+        )
+        if self.messages and self.messages[0].get("role") == "system":
+            self.messages[0]["content"] = self.system_prompt
+
     def switch_model(self, model_id: str) -> str:
         """Switch the requested model ID on the active server."""
         clean = (model_id or "").strip()
         if not clean:
             raise ValueError("Model ID must not be empty.")
         self.client.model = clean
+        self._refresh_system_prompt()
         self._last_prompt_tokens = 0
         self._last_prompt_chars = 0
         self._last_cached_tokens = 0
@@ -2069,6 +2171,7 @@ class AgentSession:
         self.client = new_client
         if old_client is not new_client:
             old_client.close()
+        self._refresh_system_prompt()
         if "effort" in profile:
             eff = normalize_effort(str(profile["effort"]))
             if eff:
@@ -2150,6 +2253,7 @@ class AgentSession:
                         self._custom_system_prompt,
                         tools_enabled=self.tools_enabled,
                         project_instructions=self._project_instructions,
+                        model=getattr(self.client, "model", None),
                     )
                     switched_cwd = target
             else:
@@ -2825,6 +2929,8 @@ class AgentSession:
         wrap_up: Optional[str],
     ) -> Dict[str, Any]:
         self._hit_step_limit = False
+        consecutive_terminal_errors = 0
+        low_ram_warned = False
         for step in range(self.max_steps + 1):
             if self.tools_enabled and self.registry is not None:
                 self.registry.refresh()
@@ -3036,9 +3142,17 @@ class AgentSession:
                     snap: Optional[Dict[str, Any]],
                     skip_diff: bool = False,
                 ) -> None:
-                    nonlocal wrap_up
+                    nonlocal wrap_up, consecutive_terminal_errors
                     self._tool_counts[fn_name] = self._tool_counts.get(fn_name, 0) + 1
                     is_err = tool_out.startswith('{"error"')
+                    term_failed = _terminal_output_failed(tool_out) if fn_name == "terminal" else False
+                    if fn_name == "terminal":
+                        if term_failed:
+                            consecutive_terminal_errors += 1
+                        else:
+                            consecutive_terminal_errors = 0
+                    elif fn_name in ("edit_file", "write_file") and not is_err:
+                        consecutive_terminal_errors = 0
                     img_payload = _tool_image_message_content(tool_out) if (not is_err and fn_name == "view_image") else None
                     if img_payload is not None:
                         note = f"  ({img_payload[1]}, {ms:.0f}ms)\n"
@@ -3083,6 +3197,11 @@ class AgentSession:
                         tool_out += (f"\n[Collider: this exact call has returned this exact result {repeats[key]} times "
                                      "in this turn. Repeating it will not change anything. Try something different, or "
                                      "answer with what you have.]")
+                    elif fn_name == "terminal" and term_failed and consecutive_terminal_errors >= 3 and consecutive_terminal_errors % 3 == 0:
+                        tool_out += (
+                            f"\n[Collider: {consecutive_terminal_errors} consecutive terminal commands failed without an edit. "
+                            "Read the exact failing source/traceback or batch diagnostics into one command instead of probing step-by-step.]"
+                        )
                     msg_content: Any = tool_out
                     if img_payload is not None:
                         parts_out = list(img_payload[0])
@@ -3159,6 +3278,24 @@ class AgentSession:
                         summary = _summarize_tool_call(fn_name, fn_args)
                         t_stream.write(_c(DIM, f"  ⚙ {summary}", t_color))
                         t_stream.flush()
+                        if fn_name == "terminal" and not low_ram_warned:
+                            try:
+                                _parsed_cmd = json.loads(fn_args) if isinstance(fn_args, str) and fn_args.strip() else (fn_args if isinstance(fn_args, dict) else {})
+                                _cmd_str = str(_parsed_cmd.get("command") or "") if isinstance(_parsed_cmd, dict) else ""
+                            except Exception:
+                                _cmd_str = ""
+                            if _cmd_str and _HEAVY_RAM_CMD_RE.search(_cmd_str):
+                                _avail = _available_ram_gib()
+                                if _avail is not None and _avail < 1.0:
+                                    low_ram_warned = True
+                                    t_stream.write(
+                                        _c(
+                                            YELLOW,
+                                            f"\n  [low RAM: {_avail:.2f} GiB free — heavy browser/test commands may swap; consider a disk-residency profile like /profile qwen4-lite]",
+                                            t_color,
+                                        )
+                                    )
+                                    t_stream.flush()
                         t0 = time.perf_counter()
                         outside = self._outside_paths(fn_name, fn_args)
                         snap: Optional[Dict[str, Any]] = None
@@ -5120,7 +5257,23 @@ def run_agent_session(
                     continue
                 if cmd == "/status":
                     st = session.client.status(timeout=2.0)
-                    print(json.dumps(st, indent=2) if st else "  Server unavailable.")
+                    if not st:
+                        print("  Server unavailable.")
+                    else:
+                        payload_st = dict(st)
+                        if cur_profile:
+                            payload_st.setdefault("profile", cur_profile)
+                        payload_st.setdefault("base_url", session.client.base_url)
+                        payload_st.setdefault("model", session.client.model)
+                        if session.context_window and "context_window" not in payload_st and "max_seq" not in payload_st:
+                            payload_st["context_window"] = session.context_window
+                        vram = _gpu_vram_mib()
+                        if vram is not None and "gpu_vram_mib" not in payload_st:
+                            payload_st["gpu_vram_mib"] = vram
+                        ram_avail = _available_ram_gib()
+                        if ram_avail is not None and "ram_avail_gib" not in payload_st:
+                            payload_st["ram_avail_gib"] = ram_avail
+                        print(json.dumps(payload_st, indent=2))
                     continue
                 custom_key = cmd[1:]
                 if custom_key in custom_cmds:

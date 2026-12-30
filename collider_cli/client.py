@@ -272,10 +272,26 @@ class ColliderClient:
 
     def status(self, timeout: float = 1.5) -> Optional[dict]:
         """Probe `/api/status` or `/health`, falling back to `/v1/models` for generic OpenAI servers."""
-        for p in ("/api/status", "/health"):
-            res = self.get_json(self._root_path(p), timeout=timeout)
-            if isinstance(res, dict):
-                return res
+        res = self.get_json(self._root_path("/api/status"), timeout=timeout)
+        if isinstance(res, dict):
+            return res
+        health = self.get_json(self._root_path("/health"), timeout=timeout)
+        if isinstance(health, dict):
+            enriched = dict(health)
+            enriched.setdefault("model", self.model)
+            if "models" not in enriched:
+                models = self.list_models(timeout=min(timeout, 1.0))
+                if models:
+                    enriched["models"] = [m.get("id") for m in models if isinstance(m, dict) and m.get("id")]
+                    if "context_window" not in enriched and "max_seq" not in enriched:
+                        for m in models:
+                            if not isinstance(m, dict):
+                                continue
+                            ctx = m.get("context_window") or m.get("max_model_len") or m.get("n_ctx") or m.get("max_seq")
+                            if isinstance(ctx, int) and ctx > 0:
+                                enriched["context_window"] = ctx
+                                break
+            return enriched
         models = self.list_models(timeout=timeout)
         if models is not None:
             return {"status": "ok", "model": self.model, "models": models}
@@ -320,6 +336,7 @@ class ColliderClient:
             "temperature": float(temperature),
             "max_tokens": int(max_tokens),
             "stream": True,
+            "stream_options": {"include_usage": True},
         }
         if top_p is not None:
             payload["top_p"] = float(top_p)
@@ -406,12 +423,17 @@ class ColliderClient:
             if ct and on_content:
                 on_content(ct)
             j_stats = dict(obj.get("fermion_stats") or {})
+            j_usage = dict(obj.get("usage") or {}) if isinstance(obj.get("usage"), dict) else {}
             j_timings = obj.get("timings") if isinstance(obj.get("timings"), dict) else {}
             if j_timings:
                 if not j_stats.get("decode_tok_s") and j_timings.get("predicted_per_second"):
                     j_stats["decode_tok_s"] = float(j_timings["predicted_per_second"])
                 if not j_stats.get("cached_tokens") and j_timings.get("cache_n"):
                     j_stats["cached_tokens"] = int(j_timings["cache_n"])
+                if not j_usage.get("prompt_tokens") and (j_timings.get("prompt_n") or j_timings.get("cache_n")):
+                    j_usage["prompt_tokens"] = int(j_timings.get("prompt_n") or 0) + int(j_timings.get("cache_n") or 0)
+                if not j_usage.get("completion_tokens") and j_timings.get("predicted_n"):
+                    j_usage["completion_tokens"] = int(j_timings["predicted_n"])
             return {
                 "thinking": rc,
                 "content": ct,
@@ -419,7 +441,7 @@ class ColliderClient:
                 "finish_reason": choice.get("finish_reason") or "stop",
                 "stats": j_stats,
                 "timings": j_timings,
-                "usage": obj.get("usage") or {},
+                "usage": j_usage,
                 "stuck": obj.get("fermion_stuck"),
                 "ttft_s": round(time.perf_counter() - t_req, 3),
                 "total_s": round(time.perf_counter() - t_req, 3),
@@ -522,6 +544,16 @@ class ColliderClient:
             if not stats.get("cached_tokens") and timings.get("cache_n"):
                 try:
                     stats["cached_tokens"] = int(timings["cache_n"])
+                except (TypeError, ValueError):
+                    pass
+            if not usage.get("prompt_tokens") and (timings.get("prompt_n") or timings.get("cache_n")):
+                try:
+                    usage["prompt_tokens"] = int(timings.get("prompt_n") or 0) + int(timings.get("cache_n") or 0)
+                except (TypeError, ValueError):
+                    pass
+            if not usage.get("completion_tokens") and timings.get("predicted_n"):
+                try:
+                    usage["completion_tokens"] = int(timings["predicted_n"])
                 except (TypeError, ValueError):
                     pass
         if not stats.get("cached_tokens") and isinstance(usage, dict):
