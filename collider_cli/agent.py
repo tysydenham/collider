@@ -51,6 +51,7 @@ from .sessions import (
 )
 from .theme import THEME_CHOICES, Theme, get_theme, gradient_rule, gradient_text, shimmer_text
 from .tools import ToolRegistry, _looks_binary, get_background_manager, preview_edit_file, run_shell_command
+from .voice import VOICE_STYLE_INSTRUCTION, VoiceController
 
 BOLD = "\033[1m"
 DIM = "\033[2m"
@@ -1400,6 +1401,7 @@ class AgentSession:
         session_name: Optional[str] = None,
         session_created_at: Optional[str] = None,
         initial_messages: Optional[List[Dict[str, Any]]] = None,
+        voice: Optional[VoiceController] = None,
     ):
         self.client = client
         self.registry = registry
@@ -1428,6 +1430,7 @@ class AgentSession:
         self.theme: Theme = get_theme(theme)
         self.hook_runner: Optional[HookRunner] = hook_runner
         self.confirm = confirm  # callable(question) -> "y" | "a" | "n"; None means not interactive
+        self.voice: Optional[VoiceController] = voice
         self.messages: List[Dict[str, Any]] = [{"role": "system", "content": self.system_prompt}]
         if initial_messages:
             for m in initial_messages:
@@ -2932,6 +2935,8 @@ class AgentSession:
         consecutive_terminal_errors = 0
         low_ram_warned = False
         for step in range(self.max_steps + 1):
+            if self.voice is not None and self.voice.is_interrupted():
+                raise KeyboardInterrupt
             if self.tools_enabled and self.registry is not None:
                 self.registry.refresh()
                 tools_schema = self._active_tool_schemas()
@@ -2972,6 +2977,8 @@ class AgentSession:
 
             def on_th(chunk: str):
                 nonlocal in_think
+                if self.voice is not None and self.voice.is_interrupted():
+                    raise KeyboardInterrupt
                 if not chunk:
                     return
                 spinner.stop()
@@ -3010,6 +3017,8 @@ class AgentSession:
 
             def write_content(chunk: str):
                 nonlocal started_content, last_char
+                if self.voice is not None and self.voice.is_interrupted():
+                    raise KeyboardInterrupt
                 if not chunk:
                     return
                 spinner.stop()
@@ -3018,6 +3027,8 @@ class AgentSession:
                 md.feed(chunk)
                 last_char = chunk[-1]
                 out.flush()
+                if self.voice is not None and self.voice.active:
+                    self.voice.feed_text(chunk)
 
             def on_ct(chunk: str):
                 nonlocal holding
@@ -3033,6 +3044,8 @@ class AgentSession:
                 write_content(chunk)
 
             extra_msgs: List[Dict[str, Any]] = []
+            if self.voice is not None and self.voice.active and step == 0:
+                extra_msgs.append({"role": "system", "content": VOICE_STYLE_INSTRUCTION})
             if self.plan_mode and step == 0:
                 extra_msgs.append(
                     {
@@ -3109,6 +3122,8 @@ class AgentSession:
             end_thinking()
             md.flush()
             out.flush()
+            if self.voice is not None and self.voice.active:
+                self.voice.flush_text()
 
             if tcs and self.tools_enabled:
                 if started_content and last_char != "\n":
@@ -3566,6 +3581,7 @@ def format_bench_report(
 
 
 HELP_TEXT = (
+    "  /voice [cmd]        Toggle full-duplex voice (on|off|pause|mute|ptt|speed|list|<name>)\n"
     "  /clear              Reset conversation history\n"
     "  /tools              List registered built-in, custom, and MCP tools\n"
     "  /effort <level>     Set reasoning effort (none, low, medium, high, xhigh)\n"
@@ -3845,6 +3861,11 @@ def run_agent_session(
     bell_after_s: float = 15.0,
     auto_compact_pct: Optional[float] = None,
     max_steps: int = 50,
+    voice_enabled: bool = False,
+    voice_name: str = "af_heart",
+    voice_speed: float = 1.05,
+    voice_ptt: bool = False,
+    voice_aec: bool = True,
 ) -> int:
     """Run one-shot or interactive REPL session."""
     ctx = _status_context_window(server_status)
@@ -3871,11 +3892,19 @@ def run_agent_session(
         session_created_at=(resumed_session.get("created_at") if resumed_session else None),
         initial_messages=(resumed_session.get("messages") if resumed_session else None),
     )
+    color = _use_color(sys.stdout)
+    voice_ctrl = VoiceController(
+        voice=voice_name,
+        speed=voice_speed,
+        ptt=voice_ptt,
+        aec_enabled=voice_aec,
+        on_status=lambda msg: (sys.stdout.write(f"\n{_c(YELLOW, msg, color)}\n"), sys.stdout.flush()),
+    )
+    session.voice = voice_ctrl
     if top_p is not None:
         session.top_p = float(top_p)
     if auto_compact_pct is not None and 50.0 <= float(auto_compact_pct) <= 98.0:
         session.auto_compact_pct = float(auto_compact_pct)
-    color = _use_color(sys.stdout)
     if interactive is None:
         interactive = one_shot_prompt is None and sys.stdin.isatty()
     read_line = input_fn or input
@@ -3995,8 +4024,9 @@ def run_agent_session(
             else:
                 vram_part = f" · vram {used_m / 1024.0:.1f}/{tot_g:.0f}G"
         plan_part = "[PLAN] · " if session.plan_mode else ""
+        voice_part = f"{voice_ctrl.footer_tag()} · " if voice_ctrl.active else ""
         prof_part = f"{cur_profile} · " if cur_profile else ""
-        right = f"{plan_part}{ctx_part}{tps_part}{vram_part} · {prof_part}{session.client.model} · {session.effort} · {session.approval}"
+        right = f"{voice_part}{plan_part}{ctx_part}{tps_part}{vram_part} · {prof_part}{session.client.model} · {session.effort} · {session.approval}"
         return "/ commands · @ file · Ctrl-R history", right
 
     def _kill_provider(prefix: str) -> List[Tuple[str, str]]:
@@ -4119,21 +4149,64 @@ def run_agent_session(
             if recap:
                 print(recap)
         print(_c(DIM, f"  Workspace: {session.cwd}  ·  type / for commands · @file to attach", color))
+        if voice_enabled:
+            try:
+                vinfo = voice_ctrl.start()
+                aec_lbl = "PipeWire AEC3" if vinfo["aec"] else "no AEC"
+                mode_lbl = "Push-to-Talk" if voice_ctrl.ptt else "Full-Duplex hands-free"
+                print(
+                    _c(
+                        GREEN,
+                        f"  🎙 Voice LIVE ({mode_lbl} · {aec_lbl} · {voice_ctrl.voice} · 0 MiB VRAM)",
+                        color,
+                    )
+                )
+            except Exception as vexc:
+                print(_c(YELLOW, f"  ! Could not start voice mode: {vexc}", color))
         print()
 
     last_ctrl_c = 0.0
     try:
         while True:
+            input_from_voice = False
             try:
-                prompt_str = f"\n{_c(BOLD, '❯', color)} " if interactive else ""
-                if live_prompt is not None:
-                    line = live_prompt.read_line("❯")
-                elif interactive and input_fn is None:
-                    sys.stdout.write(prompt_str)
-                    sys.stdout.flush()
-                    line = input("")
+                if voice_ctrl.active and not voice_ctrl.ptt and interactive and input_fn is None:
+                    kind, vline, stt_s = voice_ctrl.poll_duplex_input()
+                    if kind == "eof":
+                        print(f"\n{_c(DIM, 'Goodbye from Fermion Collider!', color)}")
+                        return 0
+                    if kind == "voice":
+                        input_from_voice = True
+                        print(
+                            f"\n{_c(CYAN, '🎙 You:', color)} {vline} "
+                            f"{_c(DIM, f'(Phonon {stt_s:.2f}s)', color)}"
+                        )
+                    line = vline
                 else:
-                    line = read_line(prompt_str)
+                    prompt_str = f"\n{_c(BOLD, '❯', color)} " if interactive else ""
+                    if live_prompt is not None:
+                        line = live_prompt.read_line("❯")
+                    elif interactive and input_fn is None:
+                        sys.stdout.write(prompt_str)
+                        sys.stdout.flush()
+                        line = input("")
+                    else:
+                        line = read_line(prompt_str)
+                    if (
+                        not line.strip()
+                        and voice_ctrl.active
+                        and voice_ctrl.ptt
+                        and interactive
+                        and input_fn is None
+                    ):
+                        vline, stt_s = voice_ctrl.record_ptt_utterance()
+                        if vline:
+                            input_from_voice = True
+                            print(
+                                f"{_c(CYAN, '🎙 You:', color)} {vline} "
+                                f"{_c(DIM, f'(Phonon {stt_s:.2f}s)', color)}"
+                            )
+                            line = vline
             except EOFError:
                 if interactive:
                     print(f"\n{_c(DIM, 'Goodbye from Fermion Collider!', color)}")
@@ -4149,9 +4222,9 @@ def run_agent_session(
                 print("\n" + _c(DIM, "(Press Ctrl-C again to exit, or Ctrl-D / /exit)", color))
                 continue
 
-            if interactive and input_fn is None and live_prompt is None:
+            if interactive and input_fn is None and live_prompt is None and not input_from_voice:
                 line = read_pasted_lines(line)
-            if interactive:
+            if interactive and not input_from_voice:
                 def _cont_line(p: str) -> str:
                     if live_prompt is not None:
                         return live_prompt.read_line("…")
@@ -4182,6 +4255,14 @@ def run_agent_session(
                 if cmd == "/clear":
                     session.reset()
                     print(_c(GREEN, "✓ Conversation cleared.", color))
+                    continue
+                if cmd == "/voice":
+                    v_arg = text[len("/voice"):].strip()
+                    try:
+                        v_msg = voice_ctrl.handle_slash_command(v_arg)
+                        print(_c(GREEN, f"✓ {v_msg}", color))
+                    except Exception as vexc:
+                        print(_c(RED, f"✗ {vexc}", color))
                     continue
                 if cmd == "/tools":
                     if not session.tools_enabled:
@@ -5466,7 +5547,17 @@ def run_agent_session(
                     if ctx_re:
                         session.context_window = ctx_re
                 t_turn = time.perf_counter()
-                session.run_turn(text, interactive=interactive)
+                voice_ctrl.begin_turn()
+                try:
+                    session.run_turn(text, interactive=interactive)
+                except KeyboardInterrupt:
+                    was_barge_in = voice_ctrl.is_interrupted()
+                    voice_ctrl.end_turn(interrupted=True)
+                    if was_barge_in:
+                        continue
+                    raise
+                else:
+                    voice_ctrl.end_turn(interrupted=False)
                 if interactive and bell_after_s > 0 and (time.perf_counter() - t_turn) >= bell_after_s:
                     if getattr(sys.stdout, "isatty", lambda: False)():
                         sys.stdout.write("\a")
@@ -5483,6 +5574,10 @@ def run_agent_session(
             except Exception as exc:
                 print(f"\n{_c(RED, '✗', _use_color(sys.stderr))} {exc}", file=sys.stderr)
     finally:
+        try:
+            voice_ctrl.stop()
+        except Exception:
+            pass
         if live_prompt is not None:
             live_prompt.save_history()
         if rl_mod is not None and rl_hist_path is not None:

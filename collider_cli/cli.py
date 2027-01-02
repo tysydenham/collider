@@ -37,7 +37,7 @@ from .sessions import latest_session, load_session
 from .theme import THEME_CHOICES
 from .tools import ToolRegistry, get_background_manager, register_builtin_tools
 
-_KNOWN_SUBCMDS = {"cli", "agent", "chat", "tools", "status", "doctor", "stop"}
+_KNOWN_SUBCMDS = {"cli", "agent", "voice", "chat", "tools", "status", "doctor", "stop"}
 
 
 class _VersionAction(argparse.Action):
@@ -230,6 +230,34 @@ def _add_shared_args(p: argparse.ArgumentParser) -> None:
         action="store_true",
         help="With --resume/--continue, switch the workspace to the folder the session was saved in",
     )
+    p.add_argument(
+        "--voice",
+        action="store_true",
+        help="Start in full-duplex hands-free voice mode (PipeWire AEC3 + Silero-VAD + Phonon-2.5-en + Kokoro)",
+    )
+    p.add_argument(
+        "--voice-name",
+        default="af_heart",
+        metavar="VOICE",
+        help="Kokoro TTS voice name (default: af_heart; use `/voice list` in session)",
+    )
+    p.add_argument(
+        "--voice-speed",
+        type=float,
+        default=1.05,
+        metavar="SPEED",
+        help="Kokoro TTS speaking speed (default: 1.05)",
+    )
+    p.add_argument(
+        "--voice-ptt",
+        action="store_true",
+        help="Use manual Push-to-Talk instead of hands-free full-duplex barge-in",
+    )
+    p.add_argument(
+        "--no-aec",
+        action="store_true",
+        help="Disable PipeWire WebRTC acoustic echo cancellation in voice mode",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -246,7 +274,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     ap.add_argument("--version", action=_VersionAction, nargs=0, help="show the version (and whether a newer release exists) and exit")
-    sub = ap.add_subparsers(dest="cmd", metavar="{cli,chat,tools,status,doctor,stop}")
+    sub = ap.add_subparsers(dest="cmd", metavar="{cli,voice,chat,tools,status,doctor,stop}")
 
     p_cli = sub.add_parser("cli", help="Interactive or one-shot local agent session with tools")
     _add_shared_args(p_cli)
@@ -256,6 +284,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_ag = sub.add_parser("agent")
     _add_shared_args(p_ag)
     p_ag.add_argument("prompt", nargs="*", help="Optional one-shot prompt")
+
+    p_voice = sub.add_parser("voice", help="Full-duplex hands-free voice agent session (Phonon-2.5-en + Kokoro + tools)")
+    _add_shared_args(p_voice)
+    p_voice.set_defaults(voice=True)
+    p_voice.add_argument("prompt", nargs="*", help="Optional initial prompt")
 
     p_chat = sub.add_parser("chat", help="Plain streaming terminal chat without local tools")
     _add_shared_args(p_chat)
@@ -802,6 +835,11 @@ def _cmd_run(args) -> int:
             bell_after_s=float(getattr(args, "bell_after_s", 15.0)),
             auto_compact_pct=getattr(args, "auto_compact_pct", None),
             max_steps=max(1, int(getattr(args, "max_steps", 50) or 50)),
+            voice_enabled=bool(getattr(args, "voice", False)),
+            voice_name=str(getattr(args, "voice_name", "af_heart") or "af_heart"),
+            voice_speed=float(getattr(args, "voice_speed", 1.05) or 1.05),
+            voice_ptt=bool(getattr(args, "voice_ptt", False)),
+            voice_aec=not bool(getattr(args, "no_aec", False)),
         )
     except RuntimeError as exc:
         print(f"✗ {exc}", file=sys.stderr)
@@ -900,7 +938,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print(f"✗ {exc}", file=sys.stderr)
                 return 1
             return _cmd_stop(args)
-        if args.cmd in ("cli", "agent", "chat"):
+        if args.cmd in ("cli", "agent", "voice", "chat"):
             try:
                 _apply_config(parser, raw, args)
             except RuntimeError as exc:

@@ -66,6 +66,7 @@ SLASH_COMMANDS: Tuple[SlashCommandSpec, ...] = (
     SlashCommandSpec("/status", "", "Query server health and KV cache telemetry"),
     SlashCommandSpec("/gpu", "", "Show GPU VRAM, system RAM, and loaded local models"),
     SlashCommandSpec("/unload", "", "Unload the model from GPU / stop the local server"),
+    SlashCommandSpec("/voice", "[on|off|name|pause|mute|ptt|speed]", "Toggle full-duplex hands-free voice (Phonon + Kokoro)", takes_arg=False),
     SlashCommandSpec("/exit", "", "Quit Collider"),
 )
 
@@ -81,6 +82,7 @@ _SUBCOMMAND_ARGS = {
     "/review": ("--staged",),
     "/sessions": ("all", "search"),
     "/copy": ("code",),
+    "/voice": ("on", "off", "pause", "mute", "ptt", "stop", "status", "list", "speed", "af_heart", "af_bella", "am_michael"),
 }
 
 _SKIP_DIRS = frozenset({".git", ".venv", "venv", "node_modules", "__pycache__", ".mypy_cache", ".pytest_cache", ".tox", "dist", "build"})
