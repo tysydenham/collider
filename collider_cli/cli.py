@@ -258,6 +258,19 @@ def _add_shared_args(p: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Disable PipeWire WebRTC acoustic echo cancellation in voice mode",
     )
+    p.add_argument(
+        "--voice-wake",
+        default="aria",
+        metavar="WORD",
+        help="Wake word in hands-free voice mode (default: aria; pass 'off' to disable)",
+    )
+    p.add_argument(
+        "--voice-wake-window",
+        type=float,
+        default=20.0,
+        metavar="SECS",
+        help="Seconds after Aria speaks to accept follow-ups without repeating wake word (0 = strict)",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -840,6 +853,8 @@ def _cmd_run(args) -> int:
             voice_speed=float(getattr(args, "voice_speed", 1.05) or 1.05),
             voice_ptt=bool(getattr(args, "voice_ptt", False)),
             voice_aec=not bool(getattr(args, "no_aec", False)),
+            voice_wake=str(getattr(args, "voice_wake", "aria") or ""),
+            voice_wake_window=float(getattr(args, "voice_wake_window", 20.0)),
         )
     except RuntimeError as exc:
         print(f"✗ {exc}", file=sys.stderr)

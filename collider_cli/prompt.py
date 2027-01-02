@@ -82,7 +82,7 @@ _SUBCOMMAND_ARGS = {
     "/review": ("--staged",),
     "/sessions": ("all", "search"),
     "/copy": ("code",),
-    "/voice": ("on", "off", "pause", "mute", "ptt", "stop", "status", "list", "speed", "af_heart", "af_bella", "am_michael"),
+    "/voice": ("on", "off", "wake", "pause", "mute", "ptt", "stop", "status", "list", "speed", "af_heart", "af_bella", "am_michael"),
 }
 
 _SKIP_DIRS = frozenset({".git", ".venv", "venv", "node_modules", "__pycache__", ".mypy_cache", ".pytest_cache", ".tox", "dist", "build"})

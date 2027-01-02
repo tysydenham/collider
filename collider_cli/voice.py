@@ -117,14 +117,212 @@ class SentenceChunker:
         return [cleaned] if cleaned else []
 
 
+class WakeWordGate:
+    """Filters room chatter unless wake word ('Aria') is spoken or follow-up window is active."""
+
+    _PREFIX = r"^(?:(?:hey|hi|ok|okay|yo|uh|um|well)\s+)*"
+    _DEFAULT_ALIASES = ("aria", "arya", "area", "ariyah", "ahria")
+
+    def __init__(self, wake_word: str = "aria", follow_window_s: float = 20.0) -> None:
+        self.wake_word = ""
+        self.follow_window_s = max(0.0, float(follow_window_s))
+        self._window_until = 0.0
+        self._pattern: Optional[re.Pattern[str]] = None
+        self.set_wake(wake_word)
+
+    def set_wake(self, word: str) -> None:
+        w = (word or "").strip().lower()
+        if not w or w in ("off", "none", "false"):
+            self.wake_word = ""
+            self._pattern = None
+            return
+        self.wake_word = w
+        variants = list(self._DEFAULT_ALIASES) if w == "aria" else [w]
+        escaped = "|".join(re.escape(v) for v in variants)
+        self._pattern = re.compile(rf"{self._PREFIX}(?:{escaped})(?:[\s,.:;!?-]+|$)", re.IGNORECASE)
+
+    def extend_window(self) -> None:
+        if self.follow_window_s > 0:
+            self._window_until = time.monotonic() + self.follow_window_s
+
+    def close_window(self) -> None:
+        self._window_until = 0.0
+
+    @property
+    def enabled(self) -> bool:
+        return self._pattern is not None
+
+    @property
+    def in_window(self) -> bool:
+        return time.monotonic() < self._window_until
+
+    def check(self, text: str) -> Tuple[bool, str, bool]:
+        raw = text.strip()
+        if not raw:
+            return False, "", False
+        if not self.enabled:
+            return True, raw, False
+        assert self._pattern is not None
+        m = self._pattern.match(raw)
+        if m:
+            rest = raw[m.end() :].strip()
+            self.extend_window()
+            return True, rest, True
+        if self.in_window:
+            low = raw.lower().strip(" .,!?")
+            if low in ("standby", "sleep", "stop listening", "go to sleep", "never mind", "nevermind"):
+                self.close_window()
+                return False, "", False
+            self.extend_window()
+            return True, raw, False
+        return False, "", False
+
+
+class BluetoothHeadsetGuard:
+    """Switches connected Bluetooth glasses/headset to HFP wideband during voice mode
+    and restores the previous A2DP profile on exit."""
+
+    def __init__(self) -> None:
+        self.card_name: Optional[str] = None
+        self.prev_profile: Optional[str] = None
+        self.bluez_source: Optional[str] = None
+        self.bluez_sink: Optional[str] = None
+
+    def activate_if_default_bluez(self) -> bool:
+        if not shutil.which("pactl"):
+            return False
+        try:
+            info = subprocess.check_output(["pactl", "info"], text=True, timeout=2)
+            def_sink = ""
+            def_src = ""
+            for line in info.splitlines():
+                if line.startswith("Default Sink:"):
+                    def_sink = line.split(":", 1)[1].strip()
+                elif line.startswith("Default Source:"):
+                    def_src = line.split(":", 1)[1].strip()
+            if "bluez" not in def_sink and "bluez" not in def_src:
+                return False
+
+            cards_txt = subprocess.check_output(["pactl", "list", "cards"], text=True, timeout=3)
+            cur_card = None
+            has_hfp = False
+            active_prof = None
+            for line in cards_txt.splitlines():
+                s = line.strip()
+                if s.startswith("Name: "):
+                    if cur_card and has_hfp:
+                        break
+                    name = s[6:].strip()
+                    cur_card = name if name.startswith("bluez_card.") else None
+                    has_hfp = False
+                    active_prof = None
+                elif cur_card:
+                    if s.startswith("headset-head-unit:") and "available: yes" in s:
+                        has_hfp = True
+                    elif s.startswith("Active Profile: "):
+                        active_prof = s.split(":", 1)[1].strip()
+            if not cur_card or not has_hfp:
+                return False
+
+            self.card_name = cur_card
+            self.prev_profile = active_prof
+            if active_prof != "headset-head-unit":
+                subprocess.run(["pactl", "set-card-profile", cur_card, "headset-head-unit"], capture_output=True, timeout=5)
+                time.sleep(0.6)
+
+            for line in subprocess.check_output(["pactl", "list", "short", "sources"], text=True, timeout=2).splitlines():
+                parts = line.split("\t")
+                if len(parts) >= 2 and parts[1].startswith("bluez_input."):
+                    self.bluez_source = parts[1].strip()
+                    break
+            for line in subprocess.check_output(["pactl", "list", "short", "sinks"], text=True, timeout=2).splitlines():
+                parts = line.split("\t")
+                if len(parts) >= 2 and parts[1].startswith("bluez_output."):
+                    self.bluez_sink = parts[1].strip()
+                    break
+            if self.bluez_source:
+                subprocess.run(["pactl", "set-default-source", self.bluez_source], capture_output=True, timeout=3)
+                return True
+        except Exception:
+            pass
+        return False
+
+    def restore(self) -> None:
+        if self.card_name and self.prev_profile and self.prev_profile != "headset-head-unit":
+            try:
+                subprocess.run(["pactl", "set-card-profile", self.card_name, self.prev_profile], capture_output=True, timeout=5)
+            except Exception:
+                pass
+        self.card_name = None
+
+
+def pick_live_mic_source() -> Optional[str]:
+    """Return default PipeWire mic if live, else auto-fallback to a live non-monitor mic."""
+    if not shutil.which("pactl") or not shutil.which("parecord"):
+        return None
+    default_src = ""
+    try:
+        for line in subprocess.check_output(["pactl", "info"], text=True, timeout=2).splitlines():
+            if line.startswith("Default Source:"):
+                default_src = line.split(":", 1)[1].strip()
+                break
+        raw_sources = subprocess.check_output(["pactl", "list", "short", "sources"], text=True, timeout=2).splitlines()
+    except Exception:
+        return None
+
+    candidates: List[str] = []
+    if default_src and ".monitor" not in default_src and "_aec_src" not in default_src:
+        candidates.append(default_src)
+    for line in raw_sources:
+        parts = line.split("\t")
+        if len(parts) < 2:
+            continue
+        name = parts[1].strip()
+        if ".monitor" in name or "_aec_src" in name or name in candidates:
+            continue
+        candidates.append(name)
+
+    best_src: Optional[str] = None
+    best_peak = 0
+    for idx, src in enumerate(candidates):
+        p = subprocess.Popen(
+            ["parecord", "--raw", "--rate=16000", "--channels=1", "--format=s16le", f"--device={src}"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            assert p.stdout is not None
+            data = p.stdout.read(16000 * 2 // 3)
+        finally:
+            p.terminate()
+            try:
+                p.wait(timeout=1)
+            except Exception:
+                p.kill()
+        if len(data) < 4:
+            continue
+        # Pure-stdlib peak check (little-endian int16)
+        import array
+        samples = array.array("h")
+        samples.frombytes(data[: len(data) - (len(data) % 2)])
+        peak = max((abs(v) for v in samples), default=0)
+        if idx == 0 and peak >= 5:
+            return src
+        if peak > best_peak:
+            best_peak = peak
+            best_src = src
+    return best_src if best_peak >= 5 else (default_src or None)
+
+
 class PipeWireAEC:
     """On-demand PipeWire WebRTC AEC3 virtual mic source + playback sink."""
 
     SOURCE_NAME = "collider_aec_src"
     SINK_NAME = "collider_aec_sink"
 
-    def __init__(self, enabled: bool = True) -> None:
+    def __init__(self, enabled: bool = True, source_master: Optional[str] = None) -> None:
         self.enabled = enabled
+        self.source_master = source_master
         self.module_id: Optional[str] = None
         self.source: Optional[str] = None
         self.sink: Optional[str] = None
@@ -144,16 +342,19 @@ class PipeWireAEC:
                     mod_id = line.split()[0]
                     subprocess.run(["pactl", "unload-module", mod_id], capture_output=True, timeout=3)
 
+            cmd = [
+                "pactl",
+                "load-module",
+                "module-echo-cancel",
+                "aec_method=webrtc",
+                f"source_name={self.SOURCE_NAME}",
+                f"sink_name={self.SINK_NAME}",
+                "use_master_format=1",
+            ]
+            if self.source_master:
+                cmd.append(f"source_master={self.source_master}")
             res = subprocess.run(
-                [
-                    "pactl",
-                    "load-module",
-                    "module-echo-cancel",
-                    "aec_method=webrtc",
-                    f"source_name={self.SOURCE_NAME}",
-                    f"sink_name={self.SINK_NAME}",
-                    "use_master_format=1",
-                ],
+                cmd,
                 capture_output=True,
                 text=True,
                 timeout=5,
@@ -164,10 +365,27 @@ class PipeWireAEC:
                 self.source = self.SOURCE_NAME
                 self.sink = self.SINK_NAME
                 time.sleep(0.15)
+                if self.source_master:
+                    self._enforce_capture_source(self.source_master)
                 return True
         except Exception:
             pass
         return False
+
+    def _enforce_capture_source(self, target_source: str) -> None:
+        """Override PipeWire module-stream-restore so Echo-Cancel Capture stays on target_source."""
+        try:
+            out = subprocess.check_output(["pactl", "list", "source-outputs"], text=True, timeout=3)
+            cur_id = None
+            for line in out.splitlines():
+                s = line.strip()
+                if s.startswith("Source Output #"):
+                    cur_id = s.split("#", 1)[1].strip()
+                elif cur_id and ('node.name = "echo-cancel-capture"' in s or 'media.name = "Echo-Cancel Capture"' in s):
+                    subprocess.run(["pactl", "move-source-output", cur_id, target_source], capture_output=True, timeout=3)
+                    cur_id = None
+        except Exception:
+            pass
 
     def stop(self) -> None:
         if self.module_id and shutil.which("pactl"):
@@ -195,6 +413,8 @@ class VoiceController:
         vad_threshold: float = 0.50,
         barge_in_threshold: float = 0.72,
         silence_s: float = 0.85,
+        wake_word: str = "aria",
+        wake_window_s: float = 20.0,
         worker_python: str = VOICE_BRIDGE_PYTHON,
         worker_script: str = KOKORO_VAD_WORKER,
         on_status: Optional[Callable[[str], None]] = None,
@@ -209,13 +429,16 @@ class VoiceController:
         self.vad_threshold = float(vad_threshold)
         self.barge_in_threshold = float(barge_in_threshold)
         self.silence_s = float(silence_s)
+        self.wake_gate = WakeWordGate(wake_word=wake_word, follow_window_s=wake_window_s)
         self.worker_python = worker_python
         self.worker_script = worker_script
         self._on_status = on_status
 
         self.active = False
         self.aec_active = False
+        self.bt_active = False
         self.voices: List[str] = []
+        self._bt = BluetoothHeadsetGuard()
         self._aec = PipeWireAEC(enabled=aec_enabled)
         self._speech: Any = None
         self._speech_lock = threading.Lock()
@@ -281,8 +504,19 @@ class VoiceController:
                 "Install the voice-bridge venv and Kokoro/Silero-VAD weights first."
             )
 
-        self._aec = PipeWireAEC(enabled=self.aec_enabled)
-        self.aec_active = self._aec.start()
+        self._bt = BluetoothHeadsetGuard()
+        self.bt_active = self._bt.activate_if_default_bluez()
+        if self.bt_active and self._bt.bluez_source:
+            self._aec = PipeWireAEC(enabled=False)
+            self.aec_active = False
+            mic_source = self._bt.bluez_source
+            out_sink = self._bt.bluez_sink
+        else:
+            live_mic = pick_live_mic_source()
+            self._aec = PipeWireAEC(enabled=self.aec_enabled, source_master=live_mic)
+            self.aec_active = self._aec.start()
+            mic_source = self._aec.source or live_mic
+            out_sink = self._aec.sink
 
         phonon_s = self._load_phonon()
 
@@ -296,11 +530,11 @@ class VoiceController:
             "--silence",
             str(self.silence_s),
         ]
-        if self._aec.source:
-            cmd += ["--source", self._aec.source]
-        if self._aec.sink:
-            cmd += ["--sink", self._aec.sink]
-        if self.aec_active:
+        if mic_source:
+            cmd += ["--source", mic_source]
+        if out_sink:
+            cmd += ["--sink", out_sink]
+        if self.aec_active or self.bt_active:
             cmd.append("--aec-active")
         if self.muted:
             cmd.append("--muted")
@@ -385,6 +619,15 @@ class VoiceController:
                         except OSError:
                             pass
                     if text and len(re.sub(r"[^a-zA-Z0-9]", "", text)) >= 2:
+                        if self.wake_gate.enabled and not self.ptt:
+                            accepted, cleaned, woke_now = self.wake_gate.check(text)
+                            if not accepted:
+                                self._emit_status(f"  (ignored room speech: {text[:60]})")
+                                continue
+                            if woke_now and not cleaned:
+                                self._emit_status(f"🎙 Awake ({self.wake_gate.follow_window_s:.0f}s window) — go ahead…")
+                                continue
+                            text = cleaned
                         self.utterance_q.put((text, decode_s))
             elif etype == "error":
                 self._emit_status(f"✗ voice {ev.get('where')}: {ev.get('error')}")
@@ -406,6 +649,8 @@ class VoiceController:
                 proc.kill()
         self._aec.stop()
         self.aec_active = False
+        self._bt.restore()
+        self.bt_active = False
 
     def begin_turn(self) -> None:
         if not self.active:
@@ -421,6 +666,8 @@ class VoiceController:
             self.stop_speaking()
         else:
             self.flush_text()
+            if self.wake_gate.enabled:
+                self.wake_gate.extend_window()
         self._send({"cmd": "set_busy", "busy": False})
 
     def is_interrupted(self) -> bool:
@@ -553,6 +800,8 @@ class VoiceController:
             "voice": self.voice,
             "speed": self.speed,
             "muted": self.muted,
+            "wake": self.wake_gate.wake_word or "off",
+            "wake_window_s": self.wake_gate.follow_window_s,
             "voice_count": len(self.voices),
         }
 
@@ -564,7 +813,8 @@ class VoiceController:
         if self.ptt:
             return f"🎙 PTT ({self.voice})"
         aec_lbl = "AEC" if self.aec_active else "VAD"
-        return f"🎙 DUPLEX·{aec_lbl} ({self.voice})"
+        wake_lbl = f"·wake:{self.wake_gate.wake_word}" if self.wake_gate.enabled else ""
+        return f"🎙 DUPLEX·{aec_lbl}{wake_lbl} ({self.voice})"
 
     def handle_slash_command(self, arg: str) -> str:
         """Process `/voice [arg]` and return a concise user-facing status message."""
@@ -613,6 +863,28 @@ class VoiceController:
         if sub == "ptt":
             self.set_ptt(not self.ptt)
             return "Switched to Push-to-Talk (press Enter to talk)." if self.ptt else "Switched to Full-Duplex hands-free."
+        if sub == "wake":
+            if len(parts) < 2:
+                st = (
+                    f"'{self.wake_gate.wake_word}' ({self.wake_gate.follow_window_s:.0f}s window)"
+                    if self.wake_gate.enabled
+                    else "OFF"
+                )
+                return f"Wake word: {st} (usage: /voice wake aria | /voice wake off | /voice wake strict)"
+            w_arg = parts[1].lower()
+            if w_arg == "off":
+                self.wake_gate.set_wake("")
+                return "Wake word OFF (listening to all speech)."
+            if w_arg == "strict":
+                if not self.wake_gate.enabled:
+                    self.wake_gate.set_wake("aria")
+                self.wake_gate.follow_window_s = 0.0
+                self.wake_gate.close_window()
+                return f"Wake word STRICT: say '{self.wake_gate.wake_word}' on every turn."
+            self.wake_gate.set_wake(w_arg)
+            if self.wake_gate.follow_window_s == 0.0:
+                self.wake_gate.follow_window_s = 20.0
+            return f"Wake word set to '{self.wake_gate.wake_word}' ({self.wake_gate.follow_window_s:.0f}s follow-up window)."
         if sub == "speed":
             if len(parts) < 2:
                 return f"Current voice speed: {self.speed:.2f}x (usage: /voice speed 1.05)"

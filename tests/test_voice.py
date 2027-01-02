@@ -7,7 +7,7 @@ import unittest
 from collider_cli.agent import AgentSession
 from collider_cli.cli import build_parser
 from collider_cli.prompt import SLASH_COMMANDS, _SUBCOMMAND_ARGS
-from collider_cli.voice import SentenceChunker, VoiceController, sanitize_for_speech
+from collider_cli.voice import SentenceChunker, VoiceController, WakeWordGate, sanitize_for_speech
 
 
 class _FakeVoice(VoiceController):
@@ -135,6 +135,26 @@ class TestVoiceModule(unittest.TestCase):
             sess.run_turn("Talk long", interactive=False, out_stream=io.StringIO(), err_stream=io.StringIO())
         # Session history must remain intact and valid after barge-in abort
         self.assertEqual(sess.messages[0]["role"], "system")
+
+    def test_wake_word_gate_filters_room_chatter_and_allows_followups(self) -> None:
+        gate = WakeWordGate(wake_word="aria", follow_window_s=15.0)
+        # Room chatter ignored while asleep
+        self.assertEqual(gate.check("Just two months ago."), (False, "", False))
+        # Wake word accepted & stripped cleanly (including Phonon alias 'Area')
+        ok, cleaned, woke = gate.check("Hey Aria, check my git status.")
+        self.assertTrue(ok and woke)
+        self.assertEqual(cleaned, "check my git status.")
+        # Follow-up accepted inside 15s window without repeating wake word
+        ok2, cleaned2, woke2 = gate.check("And push it.")
+        self.assertTrue(ok2 and not woke2)
+        self.assertEqual(cleaned2, "And push it.")
+        # Saying standby closes the follow-up window immediately
+        self.assertEqual(gate.check("standby."), (False, "", False))
+        self.assertEqual(gate.check("random chatter again"), (False, "", False))
+        # Alias works too
+        ok3, cleaned3, woke3 = gate.check("Area, list models")
+        self.assertTrue(ok3 and woke3)
+        self.assertEqual(cleaned3, "list models")
 
 
 if __name__ == "__main__":

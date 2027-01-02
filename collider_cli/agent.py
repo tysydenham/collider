@@ -3866,6 +3866,8 @@ def run_agent_session(
     voice_speed: float = 1.05,
     voice_ptt: bool = False,
     voice_aec: bool = True,
+    voice_wake: str = "aria",
+    voice_wake_window: float = 20.0,
 ) -> int:
     """Run one-shot or interactive REPL session."""
     ctx = _status_context_window(server_status)
@@ -3898,6 +3900,8 @@ def run_agent_session(
         speed=voice_speed,
         ptt=voice_ptt,
         aec_enabled=voice_aec,
+        wake_word=voice_wake,
+        wake_window_s=voice_wake_window,
         on_status=lambda msg: (sys.stdout.write(f"\n{_c(YELLOW, msg, color)}\n"), sys.stdout.flush()),
     )
     session.voice = voice_ctrl
