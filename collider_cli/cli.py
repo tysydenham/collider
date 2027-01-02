@@ -271,6 +271,18 @@ def _add_shared_args(p: argparse.ArgumentParser) -> None:
         metavar="SECS",
         help="Seconds after Aria speaks to accept follow-ups without repeating wake word (0 = strict)",
     )
+    p.add_argument(
+        "--voice-stt",
+        choices=["parakeet", "whisper", "phonon"],
+        default="parakeet",
+        help="Speech-to-text engine (default: parakeet NVIDIA Parakeet TDT 0.6B v2)",
+    )
+    p.add_argument(
+        "--voice-stt-model",
+        default="distil-large-v3",
+        metavar="MODEL",
+        help="Whisper model when --voice-stt=whisper (default: distil-large-v3; also large-v3-turbo, small.en)",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -855,6 +867,8 @@ def _cmd_run(args) -> int:
             voice_aec=not bool(getattr(args, "no_aec", False)),
             voice_wake=str(getattr(args, "voice_wake", "aria") or ""),
             voice_wake_window=float(getattr(args, "voice_wake_window", 20.0)),
+            voice_stt=str(getattr(args, "voice_stt", "parakeet") or "parakeet"),
+            voice_stt_model=str(getattr(args, "voice_stt_model", "distil-large-v3") or "distil-large-v3"),
         )
     except RuntimeError as exc:
         print(f"✗ {exc}", file=sys.stderr)

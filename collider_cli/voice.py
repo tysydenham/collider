@@ -35,6 +35,14 @@ KOKORO_VAD_WORKER = os.environ.get(
     "COLLIDER_VOICE_WORKER",
     "/home/tysydenham/.local/opt/voice-bridge/kokoro_vad_worker.py",
 )
+WHISPER_STT_WORKER = os.environ.get(
+    "COLLIDER_WHISPER_WORKER",
+    "/home/tysydenham/.local/opt/voice-bridge/whisper_worker.py",
+)
+PARAKEET_STT_WORKER = os.environ.get(
+    "COLLIDER_PARAKEET_WORKER",
+    "/home/tysydenham/.local/opt/voice-bridge/parakeet_worker.py",
+)
 DEFAULT_HOTWORDS = "AXIOM,FORGE,NEON VEIL,Aria,Tyson,Qwen,Neutrino,Kokoro,Phonon,Collider,Meta,Ray-Ban,Centauri,Neptune,Sovol,ArUco"
 VOICE_STYLE_INSTRUCTION = (
     "[VOICE MODE ACTIVE] Your responses are spoken aloud in real time via TTS. "
@@ -121,7 +129,7 @@ class WakeWordGate:
     """Filters room chatter unless wake word ('Aria') is spoken or follow-up window is active."""
 
     _PREFIX = r"^(?:(?:hey|hi|ok|okay|yo|uh|um|well)\s+)*"
-    _DEFAULT_ALIASES = ("aria", "arya", "area", "ariyah", "ahria")
+    _DEFAULT_ALIASES = ("aria", "arya", "area", "ariel", "ariak", "arias", "aria's", "ariyah", "ahria")
 
     def __init__(self, wake_word: str = "aria", follow_window_s: float = 20.0) -> None:
         self.wake_word = ""
@@ -415,8 +423,12 @@ class VoiceController:
         silence_s: float = 0.85,
         wake_word: str = "aria",
         wake_window_s: float = 20.0,
+        stt_engine: str = "parakeet",
+        stt_model: str = "distil-large-v3",
         worker_python: str = VOICE_BRIDGE_PYTHON,
         worker_script: str = KOKORO_VAD_WORKER,
+        whisper_worker_script: str = WHISPER_STT_WORKER,
+        parakeet_worker_script: str = PARAKEET_STT_WORKER,
         on_status: Optional[Callable[[str], None]] = None,
     ) -> None:
         self.voice = voice
@@ -430,8 +442,12 @@ class VoiceController:
         self.barge_in_threshold = float(barge_in_threshold)
         self.silence_s = float(silence_s)
         self.wake_gate = WakeWordGate(wake_word=wake_word, follow_window_s=wake_window_s)
+        self.stt_engine = stt_engine
+        self.stt_model = stt_model
         self.worker_python = worker_python
         self.worker_script = worker_script
+        self.whisper_worker_script = whisper_worker_script
+        self.parakeet_worker_script = parakeet_worker_script
         self._on_status = on_status
 
         self.active = False
@@ -441,6 +457,7 @@ class VoiceController:
         self._bt = BluetoothHeadsetGuard()
         self._aec = PipeWireAEC(enabled=aec_enabled)
         self._speech: Any = None
+        self._whisper_proc: Optional[subprocess.Popen] = None
         self._speech_lock = threading.Lock()
         self._proc: Optional[subprocess.Popen] = None
         self._proc_lock = threading.Lock()
@@ -487,8 +504,59 @@ class VoiceController:
         self._speech = speech
         return time.perf_counter() - t0
 
+    def _load_external_stt_worker(self, engine: str) -> float:
+        if self._whisper_proc is not None and self._whisper_proc.poll() is None:
+            return 0.0
+        script = self.parakeet_worker_script if engine == "parakeet" else self.whisper_worker_script
+        if not Path(self.worker_python).is_file() or not Path(script).is_file():
+            raise RuntimeError(f"{engine} worker script not found")
+        t0 = time.perf_counter()
+        cmd = [self.worker_python, script]
+        if engine == "whisper":
+            cmd += ["--model", self.stt_model]
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            bufsize=1,
+        )
+        assert proc.stdout is not None
+        ready_line = proc.stdout.readline()
+        if not ready_line:
+            proc.kill()
+            raise RuntimeError(f"{engine} STT worker failed to start")
+        info = json.loads(ready_line)
+        if not info.get("ready"):
+            proc.kill()
+            raise RuntimeError(f"{engine} STT worker error: {info}")
+        self._whisper_proc = proc
+        return time.perf_counter() - t0
+
+    def _load_stt(self) -> float:
+        if self.stt_engine in ("parakeet", "whisper"):
+            try:
+                return self._load_external_stt_worker(self.stt_engine)
+            except Exception:
+                self.stt_engine = "phonon"
+        return self._load_phonon()
+
     def transcribe_wav(self, wav_path: str) -> Tuple[str, float, float]:
         with self._speech_lock:
+            if self.stt_engine in ("parakeet", "whisper"):
+                if self._whisper_proc is None or self._whisper_proc.poll() is not None:
+                    self._load_external_stt_worker(self.stt_engine)
+                assert self._whisper_proc is not None and self._whisper_proc.stdin is not None and self._whisper_proc.stdout is not None
+                self._whisper_proc.stdin.write(json.dumps({"wav": wav_path}) + "\n")
+                self._whisper_proc.stdin.flush()
+                line = self._whisper_proc.stdout.readline()
+                if not line:
+                    raise RuntimeError(f"{self.stt_engine} STT worker closed unexpectedly")
+                resp = json.loads(line)
+                if "error" in resp:
+                    raise RuntimeError(resp["error"])
+                return str(resp.get("text") or "").strip(), float(resp.get("decode_s") or 0.0), float(resp.get("duration_s") or 0.0)
             if self._speech is None:
                 self._load_phonon()
             result = self._speech.transcribe_detailed(wav_path)
@@ -518,7 +586,7 @@ class VoiceController:
             mic_source = self._aec.source or live_mic
             out_sink = self._aec.sink
 
-        phonon_s = self._load_phonon()
+        stt_s = self._load_stt()
 
         cmd = [
             self.worker_python,
@@ -569,7 +637,7 @@ class VoiceController:
         self._reader_thread.start()
         return {
             **self.status_dict(),
-            "phonon_load_s": round(phonon_s, 2),
+            "stt_load_s": round(stt_s, 2),
             "worker_load_s": ready.get("load_s", 0.0),
         }
 
@@ -647,6 +715,16 @@ class VoiceController:
                     proc.wait(timeout=2)
             except Exception:
                 proc.kill()
+        wproc = self._whisper_proc
+        self._whisper_proc = None
+        if wproc is not None:
+            try:
+                if wproc.poll() is None and wproc.stdin is not None:
+                    wproc.stdin.write(json.dumps({"cmd": "quit"}) + "\n")
+                    wproc.stdin.flush()
+                    wproc.wait(timeout=2)
+            except Exception:
+                wproc.kill()
         self._aec.stop()
         self.aec_active = False
         self._bt.restore()
